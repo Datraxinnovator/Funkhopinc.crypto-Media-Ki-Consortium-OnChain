@@ -5,6 +5,7 @@ import fs from "node:fs";
 import { getDyadAppPath } from "../../paths/paths";
 import path from "node:path";
 import git from "isomorphic-git";
+import { safeJoin } from "../utils/path_utils";
 
 import log from "electron-log";
 import { executeAddDependency } from "./executeAddDependency";
@@ -14,155 +15,23 @@ import {
   executeSupabaseSql,
 } from "../../supabase_admin/supabase_management_client";
 import { isServerFunction } from "../../supabase_admin/supabase_utils";
-import { SqlQuery } from "../../lib/schemas";
+import { UserSettings } from "../../lib/schemas";
 import { gitCommit } from "../utils/git_utils";
+import { readSettings } from "@/main/settings";
+import { writeMigrationFile } from "../utils/file_utils";
+import {
+  getDyadWriteTags,
+  getDyadRenameTags,
+  getDyadDeleteTags,
+  getDyadAddDependencyTags,
+  getDyadExecuteSqlTags,
+} from "../utils/dyad_tag_parser";
+import { storeDbTimestampAtCurrentVersion } from "../utils/neon_timestamp_utils";
+
+import { FileUploadsState } from "../utils/file_uploads_state";
 
 const readFile = fs.promises.readFile;
 const logger = log.scope("response_processor");
-
-/**
- * Normalize the path to use forward slashes instead of backslashes.
- * This is important to prevent weird Git issues, particularly on Windows.
- * @param path Source path.
- * @returns Normalized path.
- */
-function normalizePath(path: string): string {
-  return path.replace(/\\/g, "/");
-}
-
-export function getDyadWriteTags(fullResponse: string): {
-  path: string;
-  content: string;
-  description?: string;
-}[] {
-  const dyadWriteRegex = /<dyad-write([^>]*)>([\s\S]*?)<\/dyad-write>/gi;
-  const pathRegex = /path="([^"]+)"/;
-  const descriptionRegex = /description="([^"]+)"/;
-
-  let match;
-  const tags: { path: string; content: string; description?: string }[] = [];
-
-  while ((match = dyadWriteRegex.exec(fullResponse)) !== null) {
-    const attributesString = match[1];
-    let content = match[2].trim();
-
-    const pathMatch = pathRegex.exec(attributesString);
-    const descriptionMatch = descriptionRegex.exec(attributesString);
-
-    if (pathMatch && pathMatch[1]) {
-      const path = pathMatch[1];
-      const description = descriptionMatch?.[1];
-
-      const contentLines = content.split("\n");
-      if (contentLines[0]?.startsWith("```")) {
-        contentLines.shift();
-      }
-      if (contentLines[contentLines.length - 1]?.startsWith("```")) {
-        contentLines.pop();
-      }
-      content = contentLines.join("\n");
-
-      tags.push({ path: normalizePath(path), content, description });
-    } else {
-      logger.warn(
-        "Found <dyad-write> tag without a valid 'path' attribute:",
-        match[0],
-      );
-    }
-  }
-  return tags;
-}
-
-export function getDyadRenameTags(fullResponse: string): {
-  from: string;
-  to: string;
-}[] {
-  const dyadRenameRegex =
-    /<dyad-rename from="([^"]+)" to="([^"]+)"[^>]*>([\s\S]*?)<\/dyad-rename>/g;
-  let match;
-  const tags: { from: string; to: string }[] = [];
-  while ((match = dyadRenameRegex.exec(fullResponse)) !== null) {
-    tags.push({
-      from: normalizePath(match[1]),
-      to: normalizePath(match[2]),
-    });
-  }
-  return tags;
-}
-
-export function getDyadDeleteTags(fullResponse: string): string[] {
-  const dyadDeleteRegex =
-    /<dyad-delete path="([^"]+)"[^>]*>([\s\S]*?)<\/dyad-delete>/g;
-  let match;
-  const paths: string[] = [];
-  while ((match = dyadDeleteRegex.exec(fullResponse)) !== null) {
-    paths.push(normalizePath(match[1]));
-  }
-  return paths;
-}
-
-export function getDyadAddDependencyTags(fullResponse: string): string[] {
-  const dyadAddDependencyRegex =
-    /<dyad-add-dependency packages="([^"]+)">[^<]*<\/dyad-add-dependency>/g;
-  let match;
-  const packages: string[] = [];
-  while ((match = dyadAddDependencyRegex.exec(fullResponse)) !== null) {
-    packages.push(...match[1].split(" "));
-  }
-  return packages;
-}
-
-export function getDyadChatSummaryTag(fullResponse: string): string | null {
-  const dyadChatSummaryRegex =
-    /<dyad-chat-summary>([\s\S]*?)<\/dyad-chat-summary>/g;
-  const match = dyadChatSummaryRegex.exec(fullResponse);
-  if (match && match[1]) {
-    return match[1].trim();
-  }
-  return null;
-}
-
-export function getDyadExecuteSqlTags(fullResponse: string): SqlQuery[] {
-  const dyadExecuteSqlRegex =
-    /<dyad-execute-sql([^>]*)>([\s\S]*?)<\/dyad-execute-sql>/g;
-  const descriptionRegex = /description="([^"]+)"/;
-  let match;
-  const queries: { content: string; description?: string }[] = [];
-
-  while ((match = dyadExecuteSqlRegex.exec(fullResponse)) !== null) {
-    const attributesString = match[1] || "";
-    let content = match[2].trim();
-    const descriptionMatch = descriptionRegex.exec(attributesString);
-    const description = descriptionMatch?.[1];
-
-    // Handle markdown code blocks if present
-    const contentLines = content.split("\n");
-    if (contentLines[0]?.startsWith("```")) {
-      contentLines.shift();
-    }
-    if (contentLines[contentLines.length - 1]?.startsWith("```")) {
-      contentLines.pop();
-    }
-    content = contentLines.join("\n");
-
-    queries.push({ content, description });
-  }
-
-  return queries;
-}
-
-export function getDyadCommandTags(fullResponse: string): string[] {
-  const dyadCommandRegex =
-    /<dyad-command type="([^"]+)"[^>]*><\/dyad-command>/g;
-  let match;
-  const commands: string[] = [];
-
-  while ((match = dyadCommandRegex.exec(fullResponse)) !== null) {
-    commands.push(match[1]);
-  }
-
-  return commands;
-}
 
 interface Output {
   message: string;
@@ -187,13 +56,19 @@ export async function processFullResponseActions(
   {
     chatSummary,
     messageId,
-  }: { chatSummary: string | undefined; messageId: number },
+  }: {
+    chatSummary: string | undefined;
+    messageId: number;
+  },
 ): Promise<{
   updatedFiles?: boolean;
   error?: string;
   extraFiles?: string[];
   extraFilesError?: string;
 }> {
+  const fileUploadsState = FileUploadsState.getInstance();
+  const fileUploadsMap = fileUploadsState.getFileUploadsForChat(chatId);
+  fileUploadsState.clear();
   logger.log("processFullResponseActions for chatId", chatId);
   // Get the app associated with the chat
   const chatWithApp = await db.query.chats.findFirst({
@@ -207,6 +82,24 @@ export async function processFullResponseActions(
     return {};
   }
 
+  if (
+    chatWithApp.app.neonProjectId &&
+    chatWithApp.app.neonDevelopmentBranchId
+  ) {
+    try {
+      await storeDbTimestampAtCurrentVersion({
+        appId: chatWithApp.app.id,
+      });
+    } catch (error) {
+      logger.error("Error creating Neon branch at current version:", error);
+      throw new Error(
+        "Could not create Neon branch; database versioning functionality is not working: " +
+          error,
+      );
+    }
+  }
+
+  const settings: UserSettings = readSettings();
   const appPath = getDyadAppPath(chatWithApp.app.path);
   const writtenFiles: string[] = [];
   const renamedFiles: string[] = [];
@@ -247,6 +140,23 @@ export async function processFullResponseActions(
             supabaseProjectId: chatWithApp.app.supabaseProjectId!,
             query: query.content,
           });
+
+          // Only write migration file if SQL execution succeeded
+          if (settings.enableSupabaseWriteSqlMigration) {
+            try {
+              const migrationFilePath = await writeMigrationFile(
+                appPath,
+                query.content,
+                query.description,
+              );
+              writtenFiles.push(migrationFilePath);
+            } catch (error) {
+              errors.push({
+                message: `Failed to write SQL migration file for: ${query.description}`,
+                error: error,
+              });
+            }
+          }
         } catch (error) {
           errors.push({
             message: `Failed to execute SQL query: ${query.content}`,
@@ -275,39 +185,64 @@ export async function processFullResponseActions(
       }
       writtenFiles.push("package.json");
       const pnpmFilename = "pnpm-lock.yaml";
-      if (fs.existsSync(path.join(appPath, pnpmFilename))) {
+      if (fs.existsSync(safeJoin(appPath, pnpmFilename))) {
         writtenFiles.push(pnpmFilename);
       }
       const packageLockFilename = "package-lock.json";
-      if (fs.existsSync(path.join(appPath, packageLockFilename))) {
+      if (fs.existsSync(safeJoin(appPath, packageLockFilename))) {
         writtenFiles.push(packageLockFilename);
       }
     }
 
-    // Process all file writes
-    for (const tag of dyadWriteTags) {
-      const filePath = tag.path;
-      const content = tag.content;
-      const fullFilePath = path.join(appPath, filePath);
+    //////////////////////
+    // File operations //
+    // Do it in this order:
+    // 1. Deletes
+    // 2. Renames
+    // 3. Writes
+    //
+    // Why?
+    // - Deleting first avoids path conflicts before the other operations.
+    // - LLMs like to rename and then edit the same file.
+    //////////////////////
 
-      // Ensure directory exists
-      const dirPath = path.dirname(fullFilePath);
-      fs.mkdirSync(dirPath, { recursive: true });
+    // Process all file deletions
+    for (const filePath of dyadDeletePaths) {
+      const fullFilePath = safeJoin(appPath, filePath);
 
-      // Write file content
-      fs.writeFileSync(fullFilePath, content);
-      logger.log(`Successfully wrote file: ${fullFilePath}`);
-      writtenFiles.push(filePath);
+      // Delete the file if it exists
+      if (fs.existsSync(fullFilePath)) {
+        if (fs.lstatSync(fullFilePath).isDirectory()) {
+          fs.rmdirSync(fullFilePath, { recursive: true });
+        } else {
+          fs.unlinkSync(fullFilePath);
+        }
+        logger.log(`Successfully deleted file: ${fullFilePath}`);
+        deletedFiles.push(filePath);
+
+        // Remove the file from git
+        try {
+          await git.remove({
+            fs,
+            dir: appPath,
+            filepath: filePath,
+          });
+        } catch (error) {
+          logger.warn(`Failed to git remove deleted file ${filePath}:`, error);
+          // Continue even if remove fails as the file was still deleted
+        }
+      } else {
+        logger.warn(`File to delete does not exist: ${fullFilePath}`);
+      }
       if (isServerFunction(filePath)) {
         try {
-          await deploySupabaseFunctions({
+          await deleteSupabaseFunction({
             supabaseProjectId: chatWithApp.app.supabaseProjectId!,
-            functionName: path.basename(path.dirname(filePath)),
-            content: content,
+            functionName: getFunctionNameFromPath(filePath),
           });
         } catch (error) {
           errors.push({
-            message: `Failed to deploy Supabase function: ${filePath}`,
+            message: `Failed to delete Supabase function: ${filePath}`,
             error: error,
           });
         }
@@ -316,8 +251,8 @@ export async function processFullResponseActions(
 
     // Process all file renames
     for (const tag of dyadRenameTags) {
-      const fromPath = path.join(appPath, tag.from);
-      const toPath = path.join(appPath, tag.to);
+      const fromPath = safeJoin(appPath, tag.from);
+      const toPath = safeJoin(appPath, tag.to);
 
       // Ensure target directory exists
       const dirPath = path.dirname(toPath);
@@ -377,43 +312,54 @@ export async function processFullResponseActions(
       }
     }
 
-    // Process all file deletions
-    for (const filePath of dyadDeletePaths) {
-      const fullFilePath = path.join(appPath, filePath);
+    // Process all file writes
+    for (const tag of dyadWriteTags) {
+      const filePath = tag.path;
+      let content: string | Buffer = tag.content;
+      const fullFilePath = safeJoin(appPath, filePath);
 
-      // Delete the file if it exists
-      if (fs.existsSync(fullFilePath)) {
-        if (fs.lstatSync(fullFilePath).isDirectory()) {
-          fs.rmdirSync(fullFilePath, { recursive: true });
-        } else {
-          fs.unlinkSync(fullFilePath);
+      // Check if content (stripped of whitespace) exactly matches a file ID and replace with actual file content
+      if (fileUploadsMap) {
+        const trimmedContent = tag.content.trim();
+        const fileInfo = fileUploadsMap.get(trimmedContent);
+        if (fileInfo) {
+          try {
+            const fileContent = await readFile(fileInfo.filePath);
+            content = fileContent;
+            logger.log(
+              `Replaced file ID ${trimmedContent} with content from ${fileInfo.originalName}`,
+            );
+          } catch (error) {
+            logger.error(
+              `Failed to read uploaded file ${fileInfo.originalName}:`,
+              error,
+            );
+            errors.push({
+              message: `Failed to read uploaded file: ${fileInfo.originalName}`,
+              error: error,
+            });
+          }
         }
-        logger.log(`Successfully deleted file: ${fullFilePath}`);
-        deletedFiles.push(filePath);
-
-        // Remove the file from git
-        try {
-          await git.remove({
-            fs,
-            dir: appPath,
-            filepath: filePath,
-          });
-        } catch (error) {
-          logger.warn(`Failed to git remove deleted file ${filePath}:`, error);
-          // Continue even if remove fails as the file was still deleted
-        }
-      } else {
-        logger.warn(`File to delete does not exist: ${fullFilePath}`);
       }
-      if (isServerFunction(filePath)) {
+
+      // Ensure directory exists
+      const dirPath = path.dirname(fullFilePath);
+      fs.mkdirSync(dirPath, { recursive: true });
+
+      // Write file content
+      fs.writeFileSync(fullFilePath, content);
+      logger.log(`Successfully wrote file: ${fullFilePath}`);
+      writtenFiles.push(filePath);
+      if (isServerFunction(filePath) && typeof content === "string") {
         try {
-          await deleteSupabaseFunction({
+          await deploySupabaseFunctions({
             supabaseProjectId: chatWithApp.app.supabaseProjectId!,
-            functionName: getFunctionNameFromPath(filePath),
+            functionName: path.basename(path.dirname(filePath)),
+            content: content,
           });
         } catch (error) {
           errors.push({
-            message: `Failed to delete Supabase function: ${filePath}`,
+            message: `Failed to deploy Supabase function: ${filePath}`,
             error: error,
           });
         }
@@ -425,8 +371,7 @@ export async function processFullResponseActions(
       writtenFiles.length > 0 ||
       renamedFiles.length > 0 ||
       deletedFiles.length > 0 ||
-      dyadAddDependencyPackages.length > 0 ||
-      dyadExecuteSqlQueries.length > 0;
+      dyadAddDependencyPackages.length > 0;
 
     let uncommittedFiles: string[] = [];
     let extraFilesError: string | undefined;

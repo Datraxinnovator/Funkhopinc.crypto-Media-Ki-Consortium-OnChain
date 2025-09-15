@@ -1,5 +1,9 @@
 import { useCallback } from "react";
-import type { ComponentSelection, Message } from "@/ipc/ipc_types";
+import type {
+  ComponentSelection,
+  Message,
+  FileAttachment,
+} from "@/ipc/ipc_types";
 import { useAtom, useSetAtom } from "jotai";
 import {
   chatErrorAtom,
@@ -21,6 +25,8 @@ import { useRunApp } from "./useRunApp";
 import { useCountTokens } from "./useCountTokens";
 import { useUserBudgetInfo } from "./useUserBudgetInfo";
 import { usePostHog } from "posthog-js/react";
+import { useCheckProblems } from "./useCheckProblems";
+import { useSettings } from "./useSettings";
 
 export function getRandomNumberId() {
   return Math.floor(Math.random() * 1_000_000_000_000_000);
@@ -41,6 +47,8 @@ export function useStreamChat({
   const { refreshAppIframe } = useRunApp();
   const { countTokens } = useCountTokens();
   const { refetchUserBudget } = useUserBudgetInfo();
+  const { checkProblems } = useCheckProblems(selectedAppId);
+  const { settings } = useSettings();
   const posthog = usePostHog();
   let chatId: number | undefined;
 
@@ -61,7 +69,7 @@ export function useStreamChat({
       prompt: string;
       chatId: number;
       redo?: boolean;
-      attachments?: File[];
+      attachments?: FileAttachment[];
       selectedComponent?: ComponentSelection | null;
     }) => {
       if (
@@ -73,6 +81,7 @@ export function useStreamChat({
 
       setError(null);
       setIsStreaming(true);
+
       let hasIncrementedStreamCount = false;
       try {
         IpcClient.getInstance().streamMessage(prompt, {
@@ -92,6 +101,9 @@ export function useStreamChat({
             if (response.updatedFiles) {
               setIsPreviewOpen(true);
               refreshAppIframe();
+              if (settings?.enableAutoFixProblems) {
+                checkProblems();
+              }
             }
             if (response.extraFiles) {
               showExtraFilesToast({
@@ -129,7 +141,15 @@ export function useStreamChat({
         setError(error instanceof Error ? error.message : String(error));
       }
     },
-    [setMessages, setIsStreaming, setIsPreviewOpen, refetchUserBudget],
+    [
+      setMessages,
+      setIsStreaming,
+      setIsPreviewOpen,
+      checkProblems,
+      selectedAppId,
+      refetchUserBudget,
+      settings,
+    ],
   );
 
   return {

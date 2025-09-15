@@ -1,8 +1,19 @@
 import { safeSend } from "../utils/safe_sender";
+import { cleanFullResponse } from "../utils/cleanFullResponse";
 
 // e.g. [dyad-qa=add-dep]
 // Canned responses for test prompts
 const TEST_RESPONSES: Record<string, string> = {
+  "ts-error": `This will get a TypeScript error.
+  
+  <dyad-write path="src/bad-file.ts" description="This will get a TypeScript error.">
+  import NonExistentClass from 'non-existent-class';
+
+  const x = new Object();
+  x.nonExistentMethod();
+  </dyad-write>
+  
+  EOM`,
   "add-dep": `I'll add that dependency for you.
   
   <dyad-add-dependency packages="deno"></dyad-add-dependency>
@@ -18,6 +29,17 @@ const TEST_RESPONSES: Record<string, string> = {
   <dyad-add-dependency packages="react-router-dom react-query"></dyad-add-dependency>
   
   EOM`,
+  write: `Hello world
+  <dyad-write path="src/hello.ts" content="Hello world">
+  console.log("Hello world");
+  </dyad-write>
+  EOM`,
+  "string-literal-leak": `BEFORE TAG
+  <dyad-write path="src/pages/locations/neighborhoods/louisville/Highlands.tsx" description="Updating Highlands neighborhood page to use <a> tags.">
+import React from 'react';
+</dyad-write>
+AFTER TAG
+`,
 };
 
 /**
@@ -64,6 +86,7 @@ export async function streamTestResponse(
 
     // Add the word plus a space
     fullResponse += chunk + " ";
+    fullResponse = cleanFullResponse(fullResponse);
 
     // Send the current accumulated response
     safeSend(event.sender, "chat:response:chunk", {

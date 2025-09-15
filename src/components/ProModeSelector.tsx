@@ -14,6 +14,7 @@ import { Label } from "@/components/ui/label";
 import { Sparkles, Info } from "lucide-react";
 import { useSettings } from "@/hooks/useSettings";
 import { IpcClient } from "@/ipc/ipc_client";
+import { hasDyadProKey, type UserSettings } from "@/lib/schemas";
 
 export function ProModeSelector() {
   const { settings, updateSettings } = useSettings();
@@ -24,13 +25,35 @@ export function ProModeSelector() {
     });
   };
 
-  const toggleSmartContext = () => {
+  const handleSmartContextChange = (
+    newValue: "off" | "conservative" | "balanced",
+  ) => {
+    if (newValue === "off") {
+      updateSettings({
+        enableProSmartFilesContextMode: false,
+        proSmartContextOption: undefined,
+      });
+    } else if (newValue === "conservative") {
+      updateSettings({
+        enableProSmartFilesContextMode: true,
+        proSmartContextOption: "conservative",
+      });
+    } else if (newValue === "balanced") {
+      updateSettings({
+        enableProSmartFilesContextMode: true,
+        proSmartContextOption: "balanced",
+      });
+    }
+  };
+
+  const toggleProEnabled = () => {
     updateSettings({
-      enableProSmartFilesContextMode: !settings?.enableProSmartFilesContextMode,
+      enableDyadPro: !settings?.enableDyadPro,
     });
   };
 
-  const proEnabled = Boolean(settings?.enableDyadPro);
+  const hasProKey = settings ? hasDyadProKey(settings) : false;
+  const proModeTogglable = hasProKey && Boolean(settings?.enableDyadPro);
 
   return (
     <Popover>
@@ -40,10 +63,10 @@ export function ProModeSelector() {
             <Button
               variant="outline"
               size="sm"
-              className="has-[>svg]:px-2 flex items-center gap-1.5 h-8 border-primary/50 hover:bg-primary/10 font-medium shadow-sm shadow-primary/10 transition-all hover:shadow-md hover:shadow-primary/15"
+              className="has-[>svg]:px-1.5 flex items-center gap-1.5 h-8 border-primary/50 hover:bg-primary/10 font-medium shadow-sm shadow-primary/10 transition-all hover:shadow-md hover:shadow-primary/15"
             >
               <Sparkles className="h-4 w-4 text-primary" />
-              <span className="text-primary font-medium">Pro</span>
+              <span className="text-primary font-medium text-xs-sm">Pro</span>
             </Button>
           </PopoverTrigger>
         </TooltipTrigger>
@@ -58,7 +81,7 @@ export function ProModeSelector() {
             </h4>
             <div className="h-px bg-gradient-to-r from-primary/50 via-primary/20 to-transparent" />
           </div>
-          {!proEnabled && (
+          {!hasProKey && (
             <div className="text-sm text-center text-muted-foreground">
               <a
                 className="inline-flex items-center justify-center gap-2 rounded-md border border-primary/30 bg-primary/10 px-3 py-2 text-sm font-medium text-primary shadow-sm transition-colors hover:bg-primary/20 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
@@ -72,24 +95,31 @@ export function ProModeSelector() {
               </a>
             </div>
           )}
-          <SelectorRow
-            id="lazy-edits"
-            label="Turbo Edits"
-            description="Makes editing files faster and cheaper."
-            tooltip="Uses a faster, cheaper model to generate full file updates."
-            proEnabled={proEnabled}
-            settingEnabled={Boolean(settings?.enableProLazyEditsMode)}
-            toggle={toggleLazyEdits}
-          />
-          <SelectorRow
-            id="smart-context"
-            label="Smart Context"
-            description="Automatically detects the most relevant files for your chat"
-            tooltip="Improve efficiency and save credits working on large codebases."
-            proEnabled={proEnabled}
-            settingEnabled={Boolean(settings?.enableProSmartFilesContextMode)}
-            toggle={toggleSmartContext}
-          />
+          <div className="flex flex-col gap-5">
+            <SelectorRow
+              id="pro-enabled"
+              label="Enable Dyad Pro"
+              description="Use Dyad Pro AI credits"
+              tooltip="Uses Dyad Pro AI credits for the main AI model and Pro modes."
+              isTogglable={hasProKey}
+              settingEnabled={Boolean(settings?.enableDyadPro)}
+              toggle={toggleProEnabled}
+            />
+            <SelectorRow
+              id="lazy-edits"
+              label="Turbo Edits"
+              description="Makes file edits faster and cheaper"
+              tooltip="Uses a faster, cheaper model to generate full file updates."
+              isTogglable={proModeTogglable}
+              settingEnabled={Boolean(settings?.enableProLazyEditsMode)}
+              toggle={toggleLazyEdits}
+            />
+            <SmartContextSelector
+              isTogglable={proModeTogglable}
+              settings={settings}
+              onValueChange={handleSmartContextChange}
+            />
+          </div>
         </div>
       </PopoverContent>
     </Popover>
@@ -101,7 +131,7 @@ function SelectorRow({
   label,
   description,
   tooltip,
-  proEnabled,
+  isTogglable,
   settingEnabled,
   toggle,
 }: {
@@ -109,16 +139,16 @@ function SelectorRow({
   label: string;
   description: string;
   tooltip: string;
-  proEnabled: boolean;
+  isTogglable: boolean;
   settingEnabled: boolean;
   toggle: () => void;
 }) {
   return (
     <div className="flex items-center justify-between">
-      <div className="space-y-2">
+      <div className="space-y-1.5">
         <Label
           htmlFor={id}
-          className={!proEnabled ? "text-muted-foreground/50" : ""}
+          className={!isTogglable ? "text-muted-foreground/50" : ""}
         >
           {label}
         </Label>
@@ -126,7 +156,7 @@ function SelectorRow({
           <Tooltip>
             <TooltipTrigger asChild>
               <Info
-                className={`h-4 w-4 cursor-help ${!proEnabled ? "text-muted-foreground/50" : "text-muted-foreground"}`}
+                className={`h-4 w-4 cursor-help ${!isTogglable ? "text-muted-foreground/50" : "text-muted-foreground"}`}
               />
             </TooltipTrigger>
             <TooltipContent side="right" className="max-w-72">
@@ -134,7 +164,7 @@ function SelectorRow({
             </TooltipContent>
           </Tooltip>
           <p
-            className={`text-xs ${!proEnabled ? "text-muted-foreground/50" : "text-muted-foreground"} max-w-55`}
+            className={`text-xs ${!isTogglable ? "text-muted-foreground/50" : "text-muted-foreground"} max-w-55`}
           >
             {description}
           </p>
@@ -142,10 +172,94 @@ function SelectorRow({
       </div>
       <Switch
         id={id}
-        checked={proEnabled ? settingEnabled : false}
+        checked={isTogglable ? settingEnabled : false}
         onCheckedChange={toggle}
-        disabled={!proEnabled}
+        disabled={!isTogglable}
       />
+    </div>
+  );
+}
+
+function SmartContextSelector({
+  isTogglable,
+  settings,
+  onValueChange,
+}: {
+  isTogglable: boolean;
+  settings: UserSettings | null;
+  onValueChange: (value: "off" | "conservative" | "balanced") => void;
+}) {
+  // Determine current value based on settings
+  const getCurrentValue = (): "off" | "conservative" | "balanced" => {
+    if (!settings?.enableProSmartFilesContextMode) {
+      return "off";
+    }
+    if (settings?.proSmartContextOption === "balanced") {
+      return "balanced";
+    }
+    if (settings?.proSmartContextOption === "conservative") {
+      return "conservative";
+    }
+    // Keep in sync with getModelClient in get_model_client.ts
+    // If enabled but no option set (undefined/falsey), it's balanced
+    return "balanced";
+  };
+
+  const currentValue = getCurrentValue();
+
+  return (
+    <div className="space-y-3">
+      <div className="space-y-1.5">
+        <Label className={!isTogglable ? "text-muted-foreground/50" : ""}>
+          Smart Context
+        </Label>
+        <div className="flex items-center gap-1">
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Info
+                className={`h-4 w-4 cursor-help ${!isTogglable ? "text-muted-foreground/50" : "text-muted-foreground"}`}
+              />
+            </TooltipTrigger>
+            <TooltipContent side="right" className="max-w-72">
+              Improve efficiency and save credits working on large codebases.
+            </TooltipContent>
+          </Tooltip>
+          <p
+            className={`text-xs ${!isTogglable ? "text-muted-foreground/50" : "text-muted-foreground"}`}
+          >
+            Optimizes your AI's code context
+          </p>
+        </div>
+      </div>
+      <div className="inline-flex rounded-md border border-input">
+        <Button
+          variant={currentValue === "off" ? "default" : "ghost"}
+          size="sm"
+          onClick={() => onValueChange("off")}
+          disabled={!isTogglable}
+          className="rounded-r-none border-r border-input h-8 px-3 text-xs flex-shrink-0"
+        >
+          Off
+        </Button>
+        <Button
+          variant={currentValue === "conservative" ? "default" : "ghost"}
+          size="sm"
+          onClick={() => onValueChange("conservative")}
+          disabled={!isTogglable}
+          className="rounded-none border-r border-input h-8 px-3 text-xs flex-shrink-0"
+        >
+          Conservative
+        </Button>
+        <Button
+          variant={currentValue === "balanced" ? "default" : "ghost"}
+          size="sm"
+          onClick={() => onValueChange("balanced")}
+          disabled={!isTogglable}
+          className="rounded-l-none h-8 px-3 text-xs flex-shrink-0"
+        >
+          Balanced
+        </Button>
+      </div>
     </div>
   );
 }

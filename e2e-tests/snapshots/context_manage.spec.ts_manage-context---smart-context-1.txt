@@ -1,6 +1,6 @@
 {
   "body": {
-    "model": "gemini/gemini-2.5-pro-preview-05-06",
+    "model": "gemini/gemini-2.5-pro",
     "max_tokens": 65535,
     "temperature": 0,
     "messages": [
@@ -16,13 +16,19 @@
     "stream": true,
     "thinking": {
       "type": "enabled",
-      "include_thoughts": true
+      "include_thoughts": true,
+      "budget_tokens": 4000
     },
     "dyad_options": {
       "files": [
         {
           "path": "a.ts",
           "content": "// a.ts\n",
+          "force": true
+        },
+        {
+          "path": "manual/baz.json",
+          "content": "[\"even json is included\"]\n",
           "force": true
         },
         {
@@ -37,7 +43,7 @@
         },
         {
           "path": "src/components/ui/helper.ts",
-          "content": "// Contents omitted for brevity",
+          "content": "// helper.ts\n",
           "force": false
         },
         {
@@ -62,7 +68,8 @@
         }
       ],
       "enable_lazy_edits": true,
-      "enable_smart_files_context": true
+      "enable_smart_files_context": true,
+      "smart_context_mode": "balanced"
     }
   },
   "headers": {

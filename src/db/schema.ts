@@ -1,6 +1,19 @@
 import { sql } from "drizzle-orm";
-import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { integer, sqliteTable, text, unique } from "drizzle-orm/sqlite-core";
 import { relations } from "drizzle-orm";
+
+export const prompts = sqliteTable("prompts", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  title: text("title").notNull(),
+  description: text("description"),
+  content: text("content").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp" })
+    .notNull()
+    .default(sql`(unixepoch())`),
+  updatedAt: integer("updated_at", { mode: "timestamp" })
+    .notNull()
+    .default(sql`(unixepoch())`),
+});
 
 export const apps = sqliteTable("apps", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -14,7 +27,17 @@ export const apps = sqliteTable("apps", {
     .default(sql`(unixepoch())`),
   githubOrg: text("github_org"),
   githubRepo: text("github_repo"),
+  githubBranch: text("github_branch"),
   supabaseProjectId: text("supabase_project_id"),
+  neonProjectId: text("neon_project_id"),
+  neonDevelopmentBranchId: text("neon_development_branch_id"),
+  neonPreviewBranchId: text("neon_preview_branch_id"),
+  vercelProjectId: text("vercel_project_id"),
+  vercelProjectName: text("vercel_project_name"),
+  vercelTeamId: text("vercel_team_id"),
+  vercelDeploymentUrl: text("vercel_deployment_url"),
+  installCommand: text("install_command"),
+  startCommand: text("start_command"),
   chatContext: text("chat_context", { mode: "json" }),
 });
 
@@ -46,9 +69,32 @@ export const messages = sqliteTable("messages", {
     .default(sql`(unixepoch())`),
 });
 
+export const versions = sqliteTable(
+  "versions",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    appId: integer("app_id")
+      .notNull()
+      .references(() => apps.id, { onDelete: "cascade" }),
+    commitHash: text("commit_hash").notNull(),
+    neonDbTimestamp: text("neon_db_timestamp"),
+    createdAt: integer("created_at", { mode: "timestamp" })
+      .notNull()
+      .default(sql`(unixepoch())`),
+    updatedAt: integer("updated_at", { mode: "timestamp" })
+      .notNull()
+      .default(sql`(unixepoch())`),
+  },
+  (table) => [
+    // Unique constraint to prevent duplicate versions
+    unique("versions_app_commit_unique").on(table.appId, table.commitHash),
+  ],
+);
+
 // Define relations
 export const appsRelations = relations(apps, ({ many }) => ({
   chats: many(chats),
+  versions: many(versions),
 }));
 
 export const chatsRelations = relations(chats, ({ many, one }) => ({
@@ -119,3 +165,10 @@ export const languageModelsRelations = relations(
     }),
   }),
 );
+
+export const versionsRelations = relations(versions, ({ one }) => ({
+  app: one(apps, {
+    fields: [versions.appId],
+    references: [apps.id],
+  }),
+}));

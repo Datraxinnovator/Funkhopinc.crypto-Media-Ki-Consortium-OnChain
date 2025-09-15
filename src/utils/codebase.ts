@@ -7,6 +7,7 @@ import { IS_TEST_BUILD } from "../ipc/utils/test_utils";
 import { glob } from "glob";
 import { AppChatContext } from "../lib/schemas";
 import { readSettings } from "@/main/settings";
+import { AsyncVirtualFileSystem } from "../../shared/VirtualFilesystem";
 
 const logger = log.scope("utils/codebase");
 
@@ -23,16 +24,74 @@ const ALLOWED_EXTENSIONS = [
   ".css",
   ".html",
   ".md",
+  ".astro",
+  ".vue",
+  ".svelte",
+  ".scss",
+  ".sass",
+  ".less",
+  // Oftentimes used as config (e.g. package.json, vercel.json) or data files (e.g. translations)
+  ".json",
+  // GitHub Actions
+  ".yml",
+  ".yaml",
+  // Needed for Capacitor projects
+  ".xml",
+  ".plist",
+  ".entitlements",
+  ".kt",
+  ".java",
+  ".gradle",
+  ".swift",
+  // Edge cases
+  // https://github.com/dyad-sh/dyad/issues/880
+  ".py",
 ];
 
 // Directories to always exclude
-const EXCLUDED_DIRS = ["node_modules", ".git", "dist", "build"];
+// Normally these files are excluded by the gitignore, but sometimes
+// people don't have their gitignore setup correctly so we want to
+// be conservative and never include these directories.
+//
+// ex: https://github.com/dyad-sh/dyad/issues/727
+const EXCLUDED_DIRS = ["node_modules", ".git", "dist", "build", ".next"];
+
+// Files to always exclude
+const EXCLUDED_FILES = ["pnpm-lock.yaml", "package-lock.json"];
 
 // Files to always include, regardless of extension
-const ALWAYS_INCLUDE_FILES = ["package.json"];
+const ALWAYS_INCLUDE_FILES = [".gitignore"];
 
-// Maximum file size to include (in bytes) - 100KB
-const MAX_FILE_SIZE = 100 * 1024;
+// File patterns to always omit (contents will be replaced with a placeholder)
+// We don't want to send environment variables to the LLM because they
+// are sensitive and users should be configuring them via the UI.
+const ALWAYS_OMITTED_FILES = [".env", ".env.local"];
+
+// File patterns to omit (contents will be replaced with a placeholder)
+//
+// Why are we not using path.join here?
+// Because we have already normalized the path to use /.
+//
+// Note: these files are only omitted when NOT using smart context.
+//
+// Why do we omit these files when not using smart context?
+//
+// Because these files are typically low-signal and adding them
+// to the context can cause users to much more quickly hit their
+// free rate limits.
+const OMITTED_FILES = [
+  ...ALWAYS_OMITTED_FILES,
+  "src/components/ui",
+  "eslint.config",
+  "tsconfig.json",
+  "tsconfig.app.json",
+  "tsconfig.node.json",
+  "tsconfig.base.json",
+  "components.json",
+];
+
+// Maximum file size to include (in bytes) - 1MB
+const MAX_FILE_SIZE = 1000 * 1024;
 
 // Maximum size for fileContentCache
 const MAX_FILE_CACHE_SIZE = 500;
@@ -124,8 +183,19 @@ async function isGitIgnored(
 /**
  * Read file contents with caching based on last modified time
  */
-async function readFileWithCache(filePath: string): Promise<string | null> {
+export async function readFileWithCache(
+  filePath: string,
+  virtualFileSystem?: AsyncVirtualFileSystem,
+): Promise<string | undefined> {
   try {
+    // Check virtual filesystem first if provided
+    if (virtualFileSystem) {
+      const virtualContent = await virtualFileSystem.readFile(filePath);
+      if (virtualContent != null) {
+        return virtualContent;
+      }
+    }
+
     // Get file stats to check the modification time
     const stats = await fsAsync.stat(filePath);
     const currentMtime = stats.mtimeMs;
@@ -140,7 +210,7 @@ async function readFileWithCache(filePath: string): Promise<string | null> {
 
     // Read file and update cache
     const rawContent = await fsAsync.readFile(filePath, "utf-8");
-    const content = cleanContent({ content: rawContent, filePath });
+    const content = rawContent;
     fileContentCache.set(filePath, {
       content,
       mtime: currentMtime,
@@ -161,34 +231,8 @@ async function readFileWithCache(filePath: string): Promise<string | null> {
     return content;
   } catch (error) {
     logger.error(`Error reading file: ${filePath}`, error);
-    return null;
+    return undefined;
   }
-}
-
-function cleanContent({
-  content,
-  filePath,
-}: {
-  content: string;
-  filePath: string;
-}): string {
-  // Why are we cleaning package.json?
-  // 1. It contains unnecessary information for LLM context
-  // 2. Fields like packageManager cause diffs in e2e test snapshots.
-  if (path.basename(filePath) === "package.json") {
-    try {
-      const { dependencies, devDependencies } = JSON.parse(content);
-      const cleanPackageJson = {
-        dependencies,
-        devDependencies,
-      };
-      return JSON.stringify(cleanPackageJson, null, 2);
-    } catch (error) {
-      logger.error(`Error cleaning package.json: ${filePath}`, error);
-      return content;
-    }
-  }
-  return content;
 }
 
 /**
@@ -228,9 +272,10 @@ async function collectFiles(dir: string, baseDir: string): Promise<string[]> {
         const subDirFiles = await collectFiles(fullPath, baseDir);
         files.push(...subDirFiles);
       } else if (entry.isFile()) {
-        // Check file extension and filename
-        const ext = path.extname(entry.name).toLowerCase();
-        const shouldAlwaysInclude = ALWAYS_INCLUDE_FILES.includes(entry.name);
+        // Skip excluded files
+        if (EXCLUDED_FILES.includes(entry.name)) {
+          return;
+        }
 
         // Skip files that are too large
         try {
@@ -243,9 +288,8 @@ async function collectFiles(dir: string, baseDir: string): Promise<string[]> {
           return;
         }
 
-        if (ALLOWED_EXTENSIONS.includes(ext) || shouldAlwaysInclude) {
-          files.push(fullPath);
-        }
+        // Include all files in the list
+        files.push(fullPath);
       }
     });
 
@@ -257,60 +301,99 @@ async function collectFiles(dir: string, baseDir: string): Promise<string[]> {
   return files;
 }
 
-// Skip large configuration files or generated code (just include the path)
-function isOmittedFile(relativePath: string): boolean {
+const OMITTED_FILE_CONTENT = "// File contents excluded from context";
+
+/**
+ * Check if file contents should be read based on extension and inclusion rules
+ */
+function shouldReadFileContents({
+  filePath,
+  normalizedRelativePath,
+}: {
+  filePath: string;
+  normalizedRelativePath: string;
+}): boolean {
+  const ext = path.extname(filePath).toLowerCase();
+  const fileName = path.basename(filePath);
+
+  // OMITTED_FILES takes precedence - never read if omitted
+  if (
+    OMITTED_FILES.some((pattern) => normalizedRelativePath.includes(pattern))
+  ) {
+    return false;
+  }
+
+  // Check if file should be included based on extension or filename
   return (
-    // Why are we not using path.join here?
-    // Because we have already normalized the path to use /.
-    relativePath.includes("src/components/ui") ||
-    relativePath.includes("eslint.config") ||
-    relativePath.includes("tsconfig.json") ||
-    relativePath.includes("package-lock.json") ||
-    // These should already be excluded based on file type, but
-    // just in case, we'll redact the contents here.
-    relativePath.includes(".env")
+    ALLOWED_EXTENSIONS.includes(ext) || ALWAYS_INCLUDE_FILES.includes(fileName)
   );
 }
 
-const OMITTED_FILE_CONTENT = "// Contents omitted for brevity";
+function shouldReadFileContentsForSmartContext({
+  filePath,
+  normalizedRelativePath,
+}: {
+  filePath: string;
+  normalizedRelativePath: string;
+}): boolean {
+  const ext = path.extname(filePath).toLowerCase();
+  const fileName = path.basename(filePath);
+
+  // ALWAYS__OMITTED_FILES takes precedence - never read if omitted
+  if (
+    ALWAYS_OMITTED_FILES.some((pattern) =>
+      normalizedRelativePath.includes(pattern),
+    )
+  ) {
+    return false;
+  }
+
+  // Check if file should be included based on extension or filename
+  return (
+    ALLOWED_EXTENSIONS.includes(ext) || ALWAYS_INCLUDE_FILES.includes(fileName)
+  );
+}
 
 /**
  * Format a file for inclusion in the codebase extract
  */
-async function formatFile(filePath: string, baseDir: string): Promise<string> {
+async function formatFile({
+  filePath,
+  normalizedRelativePath,
+  virtualFileSystem,
+}: {
+  filePath: string;
+  normalizedRelativePath: string;
+  virtualFileSystem?: AsyncVirtualFileSystem;
+}): Promise<string> {
   try {
-    const relativePath = path
-      .relative(baseDir, filePath)
-      // Why? Normalize Windows-style paths which causes lots of weird issues (e.g. Git commit)
-      .split(path.sep)
-      .join("/");
-
-    if (isOmittedFile(relativePath)) {
-      return `<dyad-file path="${relativePath}">
+    // Check if we should read file contents
+    if (!shouldReadFileContents({ filePath, normalizedRelativePath })) {
+      return `<dyad-file path="${normalizedRelativePath}">
 ${OMITTED_FILE_CONTENT}
 </dyad-file>
 
 `;
     }
 
-    const content = await readFileWithCache(filePath);
+    const content = await readFileWithCache(filePath, virtualFileSystem);
 
-    if (content === null) {
-      return `<dyad-file path="${relativePath}">
+    if (content == null) {
+      return `<dyad-file path="${normalizedRelativePath}">
 // Error reading file
 </dyad-file>
 
 `;
     }
 
-    return `<dyad-file path="${relativePath}">
+    return `<dyad-file path="${normalizedRelativePath}">
 ${content}
 </dyad-file>
 
 `;
   } catch (error) {
     logger.error(`Error reading file: ${filePath}`, error);
-    return `<dyad-file path="${path.relative(baseDir, filePath)}">
+    return `<dyad-file path="${normalizedRelativePath}">
 // Error reading file: ${error}
 </dyad-file>
 
@@ -327,14 +410,17 @@ export type CodebaseFile = {
 /**
  * Extract and format codebase files as a string to be included in prompts
  * @param appPath - Path to the codebase to extract
+ * @param virtualFileSystem - Optional virtual filesystem to apply modifications
  * @returns Object containing formatted output and individual files
  */
 export async function extractCodebase({
   appPath,
   chatContext,
+  virtualFileSystem,
 }: {
   appPath: string;
   chatContext: AppChatContext;
+  virtualFileSystem?: AsyncVirtualFileSystem;
 }): Promise<{
   formattedOutput: string;
   files: CodebaseFile[];
@@ -356,10 +442,31 @@ export async function extractCodebase({
   // Collect all relevant files
   let files = await collectFiles(appPath, appPath);
 
+  // Apply virtual filesystem modifications if provided
+  if (virtualFileSystem) {
+    // Filter out deleted files
+    const deletedFiles = new Set(
+      virtualFileSystem
+        .getDeletedFiles()
+        .map((relativePath) => path.resolve(appPath, relativePath)),
+    );
+    files = files.filter((file) => !deletedFiles.has(file));
+
+    // Add virtual files
+    const virtualFiles = virtualFileSystem.getVirtualFiles();
+    for (const virtualFile of virtualFiles) {
+      const absolutePath = path.resolve(appPath, virtualFile.path);
+      if (!files.includes(absolutePath)) {
+        files.push(absolutePath);
+      }
+    }
+  }
+
   // Collect files from contextPaths and smartContextAutoIncludes
-  const { contextPaths, smartContextAutoIncludes } = chatContext;
+  const { contextPaths, smartContextAutoIncludes, excludePaths } = chatContext;
   const includedFiles = new Set<string>();
   const autoIncludedFiles = new Set<string>();
+  const excludedFiles = new Set<string>();
 
   // Add files from contextPaths
   if (contextPaths && contextPaths.length > 0) {
@@ -394,11 +501,31 @@ export async function extractCodebase({
       const matches = await glob(pattern, {
         nodir: true,
         absolute: true,
+        ignore: "**/node_modules/**",
       });
       matches.forEach((file) => {
         const normalizedFile = path.normalize(file);
         autoIncludedFiles.add(normalizedFile);
         includedFiles.add(normalizedFile); // Also add to included files
+      });
+    }
+  }
+
+  // Add files from excludePaths
+  if (excludePaths && excludePaths.length > 0) {
+    for (const p of excludePaths) {
+      const pattern = createFullGlobPath({
+        appPath,
+        globPath: p.globPath,
+      });
+      const matches = await glob(pattern, {
+        nodir: true,
+        absolute: true,
+        ignore: "**/node_modules/**",
+      });
+      matches.forEach((file) => {
+        const normalizedFile = path.normalize(file);
+        excludedFiles.add(normalizedFile);
       });
     }
   }
@@ -409,6 +536,11 @@ export async function extractCodebase({
     files = files.filter((file) => includedFiles.has(path.normalize(file)));
   }
 
+  // Filter out excluded files (this takes precedence over include paths)
+  if (excludedFiles.size > 0) {
+    files = files.filter((file) => !excludedFiles.has(path.normalize(file)));
+  }
+
   // Sort files by modification time (oldest first)
   // This is important for cache-ability.
   const sortedFiles = await sortFilesByModificationTime([...new Set(files)]);
@@ -416,27 +548,41 @@ export async function extractCodebase({
   // Format files and collect individual file contents
   const filesArray: CodebaseFile[] = [];
   const formatPromises = sortedFiles.map(async (file) => {
-    const formattedContent = await formatFile(file, appPath);
-
     // Get raw content for the files array
-    const relativePath = path
+    const normalizedRelativePath = path
       .relative(appPath, file)
       // Why? Normalize Windows-style paths which causes lots of weird issues (e.g. Git commit)
       .split(path.sep)
       .join("/");
+    const formattedContent = await formatFile({
+      filePath: file,
+      normalizedRelativePath,
+      virtualFileSystem,
+    });
 
-    const isForced = autoIncludedFiles.has(path.normalize(file));
+    const isForced =
+      autoIncludedFiles.has(path.normalize(file)) &&
+      !excludedFiles.has(path.normalize(file));
 
-    const fileContent = isOmittedFile(relativePath)
-      ? OMITTED_FILE_CONTENT
-      : await readFileWithCache(file);
-    if (fileContent !== null) {
-      filesArray.push({
-        path: relativePath,
-        content: fileContent,
-        force: isForced,
-      });
+    // Determine file content based on whether we should read it
+    let fileContent: string;
+    if (
+      !shouldReadFileContentsForSmartContext({
+        filePath: file,
+        normalizedRelativePath,
+      })
+    ) {
+      fileContent = OMITTED_FILE_CONTENT;
+    } else {
+      const readContent = await readFileWithCache(file, virtualFileSystem);
+      fileContent = readContent ?? "// Error reading file";
     }
+
+    filesArray.push({
+      path: normalizedRelativePath,
+      content: fileContent,
+      force: isForced,
+    });
 
     return formattedContent;
   });
@@ -471,7 +617,8 @@ async function sortFilesByModificationTime(files: string[]): Promise<string[]> {
         return { file, mtime: stats.mtimeMs };
       } catch (error) {
         // If there's an error getting stats, use current time as fallback
-        logger.error(`Error getting file stats for ${file}:`, error);
+        // This can happen with virtual files, so it's not a big deal.
+        logger.warn(`Error getting file stats for ${file}:`, error);
         return { file, mtime: Date.now() };
       }
     }),

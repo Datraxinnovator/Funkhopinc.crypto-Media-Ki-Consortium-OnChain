@@ -1,14 +1,21 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+
 import {
   getDyadWriteTags,
   getDyadRenameTags,
-  getDyadDeleteTags,
-  processFullResponseActions,
   getDyadAddDependencyTags,
-} from "../ipc/processors/response_processor";
+  getDyadDeleteTags,
+} from "../ipc/utils/dyad_tag_parser";
+
+import { processFullResponseActions } from "../ipc/processors/response_processor";
+import {
+  removeDyadTags,
+  hasUnclosedDyadWrite,
+} from "../ipc/handlers/chat_stream_handlers";
 import fs from "node:fs";
 import git from "isomorphic-git";
 import { db } from "../db";
+import { cleanFullResponse } from "@/ipc/utils/cleanFullResponse";
 
 // Mock fs with default export
 vi.mock("node:fs", async () => {
@@ -16,13 +23,22 @@ vi.mock("node:fs", async () => {
     default: {
       mkdirSync: vi.fn(),
       writeFileSync: vi.fn(),
-      existsSync: vi.fn(),
+      existsSync: vi.fn().mockReturnValue(false), // Default to false to avoid creating temp directory
       renameSync: vi.fn(),
       unlinkSync: vi.fn(),
       lstatSync: vi.fn().mockReturnValue({ isDirectory: () => false }),
       promises: {
         readFile: vi.fn().mockResolvedValue(""),
       },
+    },
+    existsSync: vi.fn().mockReturnValue(false), // Also mock the named export
+    mkdirSync: vi.fn(),
+    writeFileSync: vi.fn(),
+    renameSync: vi.fn(),
+    unlinkSync: vi.fn(),
+    lstatSync: vi.fn().mockReturnValue({ isDirectory: () => false }),
+    promises: {
+      readFile: vi.fn().mockResolvedValue(""),
     },
   };
 });
@@ -135,6 +151,110 @@ console.log("TodoItem");
         description: "Creating a component for individual todo items",
         content: `import React from "react";
 console.log("TodoItem");`,
+      },
+    ]);
+  });
+
+  it("should handle missing description", () => {
+    const result = getDyadWriteTags(`
+      <dyad-write path="src/pages/locations/neighborhoods/louisville/Highlands.tsx">
+import React from 'react';
+</dyad-write>
+    `);
+    expect(result).toEqual([
+      {
+        path: "src/pages/locations/neighborhoods/louisville/Highlands.tsx",
+        description: undefined,
+        content: `import React from 'react';`,
+      },
+    ]);
+  });
+
+  it("should handle extra space", () => {
+    const result = getDyadWriteTags(
+      cleanFullResponse(`
+      <dyad-write path="src/pages/locations/neighborhoods/louisville/Highlands.tsx" description="Updating Highlands neighborhood page to use <a> tags." >
+import React from 'react';
+</dyad-write>
+    `),
+    );
+    expect(result).toEqual([
+      {
+        path: "src/pages/locations/neighborhoods/louisville/Highlands.tsx",
+        description: "Updating Highlands neighborhood page to use ＜a＞ tags.",
+        content: `import React from 'react';`,
+      },
+    ]);
+  });
+
+  it("should handle nested tags", () => {
+    const result = getDyadWriteTags(
+      cleanFullResponse(`
+      BEFORE TAG
+  <dyad-write path="src/pages/locations/neighborhoods/louisville/Highlands.tsx" description="Updating Highlands neighborhood page to use <a> tags.">
+import React from 'react';
+</dyad-write>
+AFTER TAG
+    `),
+    );
+    expect(result).toEqual([
+      {
+        path: "src/pages/locations/neighborhoods/louisville/Highlands.tsx",
+        description: "Updating Highlands neighborhood page to use ＜a＞ tags.",
+        content: `import React from 'react';`,
+      },
+    ]);
+  });
+
+  it("should handle nested tags after preprocessing", () => {
+    // Simulate the preprocessing step that cleanFullResponse would do
+    const inputWithNestedTags = `
+      BEFORE TAG
+  <dyad-write path="src/pages/locations/neighborhoods/louisville/Highlands.tsx" description="Updating Highlands neighborhood page to use <a> tags.">
+import React from 'react';
+</dyad-write>
+AFTER TAG
+    `;
+
+    const cleanedInput = cleanFullResponse(inputWithNestedTags);
+
+    const result = getDyadWriteTags(cleanedInput);
+    expect(result).toEqual([
+      {
+        path: "src/pages/locations/neighborhoods/louisville/Highlands.tsx",
+        description: "Updating Highlands neighborhood page to use ＜a＞ tags.",
+        content: `import React from 'react';`,
+      },
+    ]);
+  });
+
+  it("should handle multiple nested tags after preprocessing", () => {
+    const inputWithMultipleNestedTags = `<dyad-write path="src/file.tsx" description="Testing <div> and <span> and <a> tags.">content</dyad-write>`;
+
+    // This simulates what cleanFullResponse should do
+    const cleanedInput = cleanFullResponse(inputWithMultipleNestedTags);
+    const result = getDyadWriteTags(cleanedInput);
+    expect(result).toEqual([
+      {
+        path: "src/file.tsx",
+        description: "Testing ＜div＞ and ＜span＞ and ＜a＞ tags.",
+        content: `content`,
+      },
+    ]);
+  });
+
+  it("should handle nested tags in multiple attributes", () => {
+    const inputWithNestedInMultipleAttrs = `<dyad-write path="src/<component>.tsx" description="Testing <div> tags.">content</dyad-write>`;
+
+    // This simulates what cleanFullResponse should do
+    const cleanedInput = cleanFullResponse(inputWithNestedInMultipleAttrs);
+
+    const result = getDyadWriteTags(cleanedInput);
+    expect(result).toEqual([
+      {
+        path: "src/＜component＞.tsx",
+        description: "Testing ＜div＞ tags.",
+        content: `content`,
       },
     ]);
   });
@@ -835,5 +955,254 @@ describe("processFullResponse", () => {
     );
 
     expect(result).toEqual({ updatedFiles: true });
+  });
+});
+
+describe("removeDyadTags", () => {
+  it("should return empty string when input is empty", () => {
+    const result = removeDyadTags("");
+    expect(result).toBe("");
+  });
+
+  it("should return the same text when no dyad tags are present", () => {
+    const text = "This is a regular text without any dyad tags.";
+    const result = removeDyadTags(text);
+    expect(result).toBe(text);
+  });
+
+  it("should remove a single dyad-write tag", () => {
+    const text = `Before text <dyad-write path="src/file.js">console.log('hello');</dyad-write> After text`;
+    const result = removeDyadTags(text);
+    expect(result).toBe("Before text  After text");
+  });
+
+  it("should remove a single dyad-delete tag", () => {
+    const text = `Before text <dyad-delete path="src/file.js"></dyad-delete> After text`;
+    const result = removeDyadTags(text);
+    expect(result).toBe("Before text  After text");
+  });
+
+  it("should remove a single dyad-rename tag", () => {
+    const text = `Before text <dyad-rename from="old.js" to="new.js"></dyad-rename> After text`;
+    const result = removeDyadTags(text);
+    expect(result).toBe("Before text  After text");
+  });
+
+  it("should remove multiple different dyad tags", () => {
+    const text = `Start <dyad-write path="file1.js">code here</dyad-write> middle <dyad-delete path="file2.js"></dyad-delete> end <dyad-rename from="old.js" to="new.js"></dyad-rename> finish`;
+    const result = removeDyadTags(text);
+    expect(result).toBe("Start  middle  end  finish");
+  });
+
+  it("should remove dyad tags with multiline content", () => {
+    const text = `Before
+<dyad-write path="src/component.tsx" description="A React component">
+import React from 'react';
+
+const Component = () => {
+  return <div>Hello World</div>;
+};
+
+export default Component;
+</dyad-write>
+After`;
+    const result = removeDyadTags(text);
+    expect(result).toBe("Before\n\nAfter");
+  });
+
+  it("should handle dyad tags with complex attributes", () => {
+    const text = `Text <dyad-write path="src/file.js" description="Complex component with quotes" version="1.0">const x = "hello world";</dyad-write> more text`;
+    const result = removeDyadTags(text);
+    expect(result).toBe("Text  more text");
+  });
+
+  it("should remove dyad tags and trim whitespace", () => {
+    const text = `  <dyad-write path="file.js">code</dyad-write>  `;
+    const result = removeDyadTags(text);
+    expect(result).toBe("");
+  });
+
+  it("should handle nested content that looks like tags", () => {
+    const text = `<dyad-write path="file.js">
+const html = '<div>Hello</div>';
+const component = <Component />;
+</dyad-write>`;
+    const result = removeDyadTags(text);
+    expect(result).toBe("");
+  });
+
+  it("should handle self-closing dyad tags", () => {
+    const text = `Before <dyad-delete path="file.js" /> After`;
+    const result = removeDyadTags(text);
+    expect(result).toBe('Before <dyad-delete path="file.js" /> After');
+  });
+
+  it("should handle malformed dyad tags gracefully", () => {
+    const text = `Before <dyad-write path="file.js">unclosed tag After`;
+    const result = removeDyadTags(text);
+    expect(result).toBe('Before <dyad-write path="file.js">unclosed tag After');
+  });
+
+  it("should handle dyad tags with special characters in content", () => {
+    const text = `<dyad-write path="file.js">
+const regex = /<div[^>]*>.*?</div>/g;
+const special = "Special chars: @#$%^&*()[]{}|\\";
+</dyad-write>`;
+    const result = removeDyadTags(text);
+    expect(result).toBe("");
+  });
+
+  it("should handle multiple dyad tags of the same type", () => {
+    const text = `<dyad-write path="file1.js">code1</dyad-write> between <dyad-write path="file2.js">code2</dyad-write>`;
+    const result = removeDyadTags(text);
+    expect(result).toBe("between");
+  });
+
+  it("should handle dyad tags with custom tag names", () => {
+    const text = `Before <dyad-custom-action param="value">content</dyad-custom-action> After`;
+    const result = removeDyadTags(text);
+    expect(result).toBe("Before  After");
+  });
+});
+
+describe("hasUnclosedDyadWrite", () => {
+  it("should return false when there are no dyad-write tags", () => {
+    const text = "This is just regular text without any dyad tags.";
+    const result = hasUnclosedDyadWrite(text);
+    expect(result).toBe(false);
+  });
+
+  it("should return false when dyad-write tag is properly closed", () => {
+    const text = `<dyad-write path="src/file.js">console.log('hello');</dyad-write>`;
+    const result = hasUnclosedDyadWrite(text);
+    expect(result).toBe(false);
+  });
+
+  it("should return true when dyad-write tag is not closed", () => {
+    const text = `<dyad-write path="src/file.js">console.log('hello');`;
+    const result = hasUnclosedDyadWrite(text);
+    expect(result).toBe(true);
+  });
+
+  it("should return false when dyad-write tag with attributes is properly closed", () => {
+    const text = `<dyad-write path="src/file.js" description="A test file">console.log('hello');</dyad-write>`;
+    const result = hasUnclosedDyadWrite(text);
+    expect(result).toBe(false);
+  });
+
+  it("should return true when dyad-write tag with attributes is not closed", () => {
+    const text = `<dyad-write path="src/file.js" description="A test file">console.log('hello');`;
+    const result = hasUnclosedDyadWrite(text);
+    expect(result).toBe(true);
+  });
+
+  it("should return false when there are multiple closed dyad-write tags", () => {
+    const text = `<dyad-write path="src/file1.js">code1</dyad-write>
+    Some text in between
+    <dyad-write path="src/file2.js">code2</dyad-write>`;
+    const result = hasUnclosedDyadWrite(text);
+    expect(result).toBe(false);
+  });
+
+  it("should return true when the last dyad-write tag is unclosed", () => {
+    const text = `<dyad-write path="src/file1.js">code1</dyad-write>
+    Some text in between
+    <dyad-write path="src/file2.js">code2`;
+    const result = hasUnclosedDyadWrite(text);
+    expect(result).toBe(true);
+  });
+
+  it("should return false when first tag is unclosed but last tag is closed", () => {
+    const text = `<dyad-write path="src/file1.js">code1
+    Some text in between
+    <dyad-write path="src/file2.js">code2</dyad-write>`;
+    const result = hasUnclosedDyadWrite(text);
+    expect(result).toBe(false);
+  });
+
+  it("should handle multiline content correctly", () => {
+    const text = `<dyad-write path="src/component.tsx" description="React component">
+import React from 'react';
+
+const Component = () => {
+  return (
+    <div>
+      <h1>Hello World</h1>
+    </div>
+  );
+};
+
+export default Component;
+</dyad-write>`;
+    const result = hasUnclosedDyadWrite(text);
+    expect(result).toBe(false);
+  });
+
+  it("should handle multiline unclosed content correctly", () => {
+    const text = `<dyad-write path="src/component.tsx" description="React component">
+import React from 'react';
+
+const Component = () => {
+  return (
+    <div>
+      <h1>Hello World</h1>
+    </div>
+  );
+};
+
+export default Component;`;
+    const result = hasUnclosedDyadWrite(text);
+    expect(result).toBe(true);
+  });
+
+  it("should handle complex attributes correctly", () => {
+    const text = `<dyad-write path="src/file.js" description="File with quotes and special chars" version="1.0" author="test">
+const message = "Hello 'world'";
+const regex = /<div[^>]*>/g;
+</dyad-write>`;
+    const result = hasUnclosedDyadWrite(text);
+    expect(result).toBe(false);
+  });
+
+  it("should handle text before and after dyad-write tags", () => {
+    const text = `Some text before the tag
+<dyad-write path="src/file.js">console.log('hello');</dyad-write>
+Some text after the tag`;
+    const result = hasUnclosedDyadWrite(text);
+    expect(result).toBe(false);
+  });
+
+  it("should handle unclosed tag with text after", () => {
+    const text = `Some text before the tag
+<dyad-write path="src/file.js">console.log('hello');
+Some text after the unclosed tag`;
+    const result = hasUnclosedDyadWrite(text);
+    expect(result).toBe(true);
+  });
+
+  it("should handle empty dyad-write tags", () => {
+    const text = `<dyad-write path="src/file.js"></dyad-write>`;
+    const result = hasUnclosedDyadWrite(text);
+    expect(result).toBe(false);
+  });
+
+  it("should handle unclosed empty dyad-write tags", () => {
+    const text = `<dyad-write path="src/file.js">`;
+    const result = hasUnclosedDyadWrite(text);
+    expect(result).toBe(true);
+  });
+
+  it("should focus on the last opening tag when there are mixed states", () => {
+    const text = `<dyad-write path="src/file1.js">completed content</dyad-write>
+    <dyad-write path="src/file2.js">unclosed content
+    <dyad-write path="src/file3.js">final content</dyad-write>`;
+    const result = hasUnclosedDyadWrite(text);
+    expect(result).toBe(false);
+  });
+
+  it("should handle tags with special characters in attributes", () => {
+    const text = `<dyad-write path="src/file-name_with.special@chars.js" description="File with special chars in path">content</dyad-write>`;
+    const result = hasUnclosedDyadWrite(text);
+    expect(result).toBe(false);
   });
 });

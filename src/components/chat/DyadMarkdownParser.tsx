@@ -15,6 +15,7 @@ import { useAtomValue } from "jotai";
 import { isStreamingAtom } from "@/atoms/chatAtoms";
 import { CustomTagState } from "./stateTypes";
 import { DyadOutput } from "./DyadOutput";
+import { DyadProblemSummary } from "./DyadProblemSummary";
 import { IpcClient } from "@/ipc/ipc_client";
 
 interface DyadMarkdownParserProps {
@@ -117,10 +118,12 @@ function preprocessUnclosedTags(content: string): {
     "dyad-execute-sql",
     "dyad-add-integration",
     "dyad-output",
+    "dyad-problem-report",
     "dyad-chat-summary",
     "dyad-edit",
     "dyad-codebase-context",
     "think",
+    "dyad-command",
   ];
 
   let processedContent = content;
@@ -182,10 +185,12 @@ function parseCustomTags(content: string): ContentPiece[] {
     "dyad-execute-sql",
     "dyad-add-integration",
     "dyad-output",
+    "dyad-problem-report",
     "dyad-chat-summary",
     "dyad-edit",
     "dyad-codebase-context",
     "think",
+    "dyad-command",
   ];
 
   const tagPattern = new RegExp(
@@ -404,8 +409,19 @@ function renderCustomTag(
         </DyadOutput>
       );
 
+    case "dyad-problem-report":
+      return (
+        <DyadProblemSummary summary={attributes.summary}>
+          {content}
+        </DyadProblemSummary>
+      );
+
     case "dyad-chat-summary":
       // Don't render anything for dyad-chat-summary
+      return null;
+
+    case "dyad-command":
+      // Don't render anything for dyad-command
       return null;
 
     default:

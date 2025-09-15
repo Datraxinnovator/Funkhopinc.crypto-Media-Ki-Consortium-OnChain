@@ -9,16 +9,16 @@ import { messages, chats } from "../../db/schema";
 import { desc, eq, and } from "drizzle-orm";
 import path from "node:path"; // Import path for basename
 // Import tag parsers
+import { processFullResponseActions } from "../processors/response_processor";
 import {
-  getDyadAddDependencyTags,
-  getDyadChatSummaryTag,
+  getDyadWriteTags,
+  getDyadRenameTags,
   getDyadDeleteTags,
   getDyadExecuteSqlTags,
-  getDyadRenameTags,
-  getDyadWriteTags,
+  getDyadAddDependencyTags,
+  getDyadChatSummaryTag,
   getDyadCommandTags,
-  processFullResponseActions,
-} from "../processors/response_processor";
+} from "../utils/dyad_tag_parser";
 import log from "electron-log";
 import { isServerFunction } from "../../supabase_admin/supabase_utils";
 import {
@@ -32,6 +32,7 @@ import { withLock } from "../utils/lock_utils";
 import { createLoggedHandler } from "./safe_handle";
 import { ApproveProposalResult } from "../ipc_types";
 import { validateChatContext } from "../utils/context_paths_utils";
+import { readSettings } from "@/main/settings";
 
 const logger = log.scope("proposal_handlers");
 const handle = createLoggedHandler(logger);
@@ -333,6 +334,12 @@ const approveProposalHandler = async (
   _event: IpcMainInvokeEvent,
   { chatId, messageId }: { chatId: number; messageId: number },
 ): Promise<ApproveProposalResult> => {
+  const settings = readSettings();
+  if (settings.selectedChatMode === "ask") {
+    throw new Error(
+      "Ask mode is not supported for proposal approval. Please switch to build mode.",
+    );
+  }
   // 1. Fetch the specific assistant message
   const messageToApprove = await db.query.messages.findFirst({
     where: and(

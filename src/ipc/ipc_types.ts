@@ -1,10 +1,17 @@
 import { z } from "zod";
+import type { ProblemReport, Problem } from "../../shared/tsc_types";
+export type { ProblemReport, Problem };
 
 export interface AppOutput {
-  type: "stdout" | "stderr" | "info" | "client-error";
+  type: "stdout" | "stderr" | "info" | "client-error" | "input-requested";
   message: string;
   timestamp: number;
   appId: number;
+}
+
+export interface RespondToAppInputParams {
+  appId: number;
+  response: string;
 }
 
 export interface ListAppsResponse {
@@ -20,6 +27,7 @@ export interface ChatStreamParams {
     name: string;
     type: string;
     data: string; // Base64 encoded file data
+    attachmentType: "upload-to-codebase" | "chat-context"; // FileAttachment type
   }>;
   selectedComponent: ComponentSelection | null;
 }
@@ -29,6 +37,12 @@ export interface ChatResponseEnd {
   updatedFiles: boolean;
   extraFiles?: string[];
   extraFilesError?: string;
+}
+
+export interface ChatProblemsEvent {
+  chatId: number;
+  appId: number;
+  problems: ProblemReport;
 }
 
 export interface CreateAppParams {
@@ -52,6 +66,8 @@ export interface Message {
   content: string;
   approvalState?: "approved" | "rejected" | null;
   commitHash?: string | null;
+  dbTimestamp?: string | null;
+  createdAt?: Date | string;
 }
 
 export interface Chat {
@@ -59,6 +75,7 @@ export interface Chat {
   title: string;
   messages: Message[];
   initialCommitHash?: string | null;
+  dbTimestamp?: string | null;
 }
 
 export interface App {
@@ -70,14 +87,25 @@ export interface App {
   updatedAt: Date;
   githubOrg: string | null;
   githubRepo: string | null;
+  githubBranch: string | null;
   supabaseProjectId: string | null;
   supabaseProjectName: string | null;
+  neonProjectId: string | null;
+  neonDevelopmentBranchId: string | null;
+  neonPreviewBranchId: string | null;
+  vercelProjectId: string | null;
+  vercelProjectName: string | null;
+  vercelTeamSlug: string | null;
+  vercelDeploymentUrl: string | null;
+  installCommand: string | null;
+  startCommand: string | null;
 }
 
 export interface Version {
   oid: string;
   message: string;
   timestamp: number;
+  dbTimestamp?: string | null;
 }
 
 export type BranchResult = { branch: string };
@@ -127,6 +155,7 @@ export interface TokenCountResult {
   totalTokens: number;
   messageHistoryTokens: number;
   codebaseTokens: number;
+  mentionedAppsTokens: number;
   inputTokens: number;
   systemPromptTokens: number;
   contextWindow: number;
@@ -144,6 +173,7 @@ export interface LanguageModelProvider {
   hasFreeTier?: boolean;
   websiteUrl?: string;
   gatewayPrefix?: string;
+  secondary?: boolean;
   envVarName?: string;
   apiBaseUrl?: string;
   type: "custom" | "local" | "cloud";
@@ -158,6 +188,8 @@ export type LanguageModel =
       tag?: string;
       maxOutputTokens?: number;
       contextWindow?: number;
+      temperature?: number;
+      dollarSigns?: number;
       type: "custom";
     }
   | {
@@ -167,7 +199,8 @@ export type LanguageModel =
       tag?: string;
       maxOutputTokens?: number;
       contextWindow?: number;
-      supportsTurboEdits?: boolean;
+      temperature?: number;
+      dollarSigns?: number;
       type: "local" | "cloud";
     };
 
@@ -199,6 +232,8 @@ export interface ApproveProposalResult {
 export interface ImportAppParams {
   path: string;
   appName: string;
+  installCommand?: string;
+  startCommand?: string;
 }
 
 export interface CopyAppParams {
@@ -239,4 +274,179 @@ export interface AppUpgrade {
   description: string;
   manualUpgradeUrl: string;
   isNeeded: boolean;
+}
+
+export interface EditAppFileReturnType {
+  warning?: string;
+}
+
+export interface EnvVar {
+  key: string;
+  value: string;
+}
+
+export interface SetAppEnvVarsParams {
+  appId: number;
+  envVars: EnvVar[];
+}
+
+export interface GetAppEnvVarsParams {
+  appId: number;
+}
+
+export interface ConnectToExistingVercelProjectParams {
+  projectId: string;
+  appId: number;
+}
+
+export interface IsVercelProjectAvailableResponse {
+  available: boolean;
+  error?: string;
+}
+
+export interface CreateVercelProjectParams {
+  name: string;
+  appId: number;
+}
+
+export interface GetVercelDeploymentsParams {
+  appId: number;
+}
+
+export interface VercelDeployment {
+  uid: string;
+  url: string;
+  state: string;
+  createdAt: number;
+  target: string;
+  readyState: string;
+}
+
+export interface DisconnectVercelProjectParams {
+  appId: number;
+}
+
+export interface IsVercelProjectAvailableParams {
+  name: string;
+}
+
+export interface SaveVercelAccessTokenParams {
+  token: string;
+}
+
+export interface VercelProject {
+  id: string;
+  name: string;
+  framework: string | null;
+}
+
+export interface UpdateChatParams {
+  chatId: number;
+  title: string;
+}
+
+export interface UploadFileToCodebaseParams {
+  appId: number;
+  filePath: string;
+  fileData: string; // Base64 encoded file data
+  fileName: string;
+}
+
+export interface UploadFileToCodebaseResult {
+  success: boolean;
+  filePath: string;
+}
+
+// --- Prompts ---
+export interface PromptDto {
+  id: number;
+  title: string;
+  description: string | null;
+  content: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface CreatePromptParamsDto {
+  title: string;
+  description?: string;
+  content: string;
+}
+
+export interface UpdatePromptParamsDto extends CreatePromptParamsDto {
+  id: number;
+}
+
+export interface FileAttachment {
+  file: File;
+  type: "upload-to-codebase" | "chat-context";
+}
+
+// --- Neon Types ---
+export interface CreateNeonProjectParams {
+  name: string;
+  appId: number;
+}
+
+export interface NeonProject {
+  id: string;
+  name: string;
+  connectionString: string;
+  branchId: string;
+}
+
+export interface NeonBranch {
+  type: "production" | "development" | "snapshot" | "preview";
+  branchId: string;
+  branchName: string;
+  lastUpdated: string; // ISO timestamp
+  parentBranchId?: string; // ID of the parent branch
+  parentBranchName?: string; // Name of the parent branch
+}
+
+export interface GetNeonProjectParams {
+  appId: number;
+}
+
+export interface GetNeonProjectResponse {
+  projectId: string;
+  projectName: string;
+  orgId: string;
+  branches: NeonBranch[];
+}
+
+export interface RevertVersionParams {
+  appId: number;
+  previousVersionId: string;
+}
+
+export type RevertVersionResponse =
+  | { successMessage: string }
+  | { warningMessage: string };
+
+// --- Help Bot Types ---
+export interface StartHelpChatParams {
+  sessionId: string;
+  message: string;
+}
+
+export interface HelpChatResponseChunk {
+  sessionId: string;
+  delta: string;
+  type: "text";
+}
+
+export interface HelpChatResponseReasoning {
+  sessionId: string;
+  delta: string;
+  type: "reasoning";
+}
+
+export interface HelpChatResponseEnd {
+  sessionId: string;
+}
+
+export interface HelpChatResponseError {
+  sessionId: string;
+  error: string;
 }

@@ -4,20 +4,26 @@ import { registerIpcHandlers } from "./ipc/ipc_host";
 import dotenv from "dotenv";
 // @ts-ignore
 import started from "electron-squirrel-startup";
-import { updateElectronApp } from "update-electron-app";
+import { updateElectronApp, UpdateSourceType } from "update-electron-app";
 import log from "electron-log";
-import { readSettings, writeSettings } from "./main/settings";
+import {
+  getSettingsFilePath,
+  readSettings,
+  writeSettings,
+} from "./main/settings";
 import { handleSupabaseOAuthReturn } from "./supabase_admin/supabase_return_handler";
 import { handleDyadProReturn } from "./main/pro";
 import { IS_TEST_BUILD } from "./ipc/utils/test_utils";
+import { BackupManager } from "./backup_manager";
+import { getDatabasePath, initializeDatabase } from "./db";
+import { UserSettings } from "./lib/schemas";
+import { handleNeonOAuthReturn } from "./neon_admin/neon_return_handler";
 
 log.errorHandler.startCatching();
 log.eventLogger.startLogging();
 log.scope.labelPadding = false;
 
 const logger = log.scope("main");
-
-updateElectronApp(); // additional configuration options available
 
 // Load environment variables from .env file
 dotenv.config();
@@ -42,17 +48,40 @@ if (process.defaultApp) {
 }
 
 export async function onReady() {
-  await onFirstRunMaybe();
+  try {
+    const backupManager = new BackupManager({
+      settingsFile: getSettingsFilePath(),
+      dbFile: getDatabasePath(),
+    });
+    await backupManager.initialize();
+  } catch (e) {
+    logger.error("Error initializing backup manager", e);
+  }
+  initializeDatabase();
+  const settings = readSettings();
+  await onFirstRunMaybe(settings);
+  createWindow();
+
+  logger.info("Auto-update enabled=", settings.enableAutoUpdate);
+  if (settings.enableAutoUpdate) {
+    // Technically we could just pass the releaseChannel directly to the host,
+    // but this is more explicit and falls back to stable if there's an unknown
+    // release channel.
+    const postfix = settings.releaseChannel === "beta" ? "beta" : "stable";
+    const host = `https://api.dyad.sh/v1/update/${postfix}`;
+    logger.info("Auto-update release channel=", postfix);
+    updateElectronApp({
+      logger,
+      updateSource: {
+        type: UpdateSourceType.ElectronPublicUpdateService,
+        repo: "dyad-sh/dyad",
+        host,
+      },
+    }); // additional configuration options available
+  }
 }
 
-app.whenReady().then(onReady);
-
-/**
- * Is this the first run of Fiddle? If so, perform
- * tasks that we only want to do in this case.
- */
-export async function onFirstRunMaybe() {
-  const settings = readSettings();
+export async function onFirstRunMaybe(settings: UserSettings) {
   if (!settings.hasRunBefore) {
     await promptMoveToApplicationsFolder();
     writeSettings({
@@ -148,11 +177,7 @@ if (!gotTheLock) {
     // the commandLine is array of strings in which last element is deep link url
     handleDeepLinkReturn(commandLine.pop()!);
   });
-
-  // Create mainWindow, load the rest of the app, etc...
-  app.whenReady().then(() => {
-    createWindow();
-  });
+  app.whenReady().then(onReady);
 }
 
 // Handle the protocol. In this case, we choose to show an Error Box.
@@ -184,6 +209,24 @@ function handleDeepLinkReturn(url: string) {
     );
     return;
   }
+  if (parsed.hostname === "neon-oauth-return") {
+    const token = parsed.searchParams.get("token");
+    const refreshToken = parsed.searchParams.get("refreshToken");
+    const expiresIn = Number(parsed.searchParams.get("expiresIn"));
+    if (!token || !refreshToken || !expiresIn) {
+      dialog.showErrorBox(
+        "Invalid URL",
+        "Expected token, refreshToken, and expiresIn",
+      );
+      return;
+    }
+    handleNeonOAuthReturn({ token, refreshToken, expiresIn });
+    // Send message to renderer to trigger re-render
+    mainWindow?.webContents.send("deep-link-received", {
+      type: parsed.hostname,
+    });
+    return;
+  }
   if (parsed.hostname === "supabase-oauth-return") {
     const token = parsed.searchParams.get("token");
     const refreshToken = parsed.searchParams.get("refreshToken");
@@ -199,7 +242,6 @@ function handleDeepLinkReturn(url: string) {
     // Send message to renderer to trigger re-render
     mainWindow?.webContents.send("deep-link-received", {
       type: parsed.hostname,
-      url,
     });
     return;
   }
@@ -216,7 +258,6 @@ function handleDeepLinkReturn(url: string) {
     // Send message to renderer to trigger re-render
     mainWindow?.webContents.send("deep-link-received", {
       type: parsed.hostname,
-      url,
     });
     return;
   }

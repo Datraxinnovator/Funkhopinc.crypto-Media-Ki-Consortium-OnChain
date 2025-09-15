@@ -14,12 +14,11 @@ import {
   Database,
   ChevronsUpDown,
   ChevronsDownUp,
-  Paperclip,
   ChartColumnIncreasing,
   SendHorizontalIcon,
 } from "lucide-react";
 import type React from "react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 import { useSettings } from "@/hooks/useSettings";
 import { IpcClient } from "@/ipc/ipc_client";
@@ -58,18 +57,20 @@ import { useVersions } from "@/hooks/useVersions";
 import { useAttachments } from "@/hooks/useAttachments";
 import { AttachmentsList } from "./AttachmentsList";
 import { DragDropOverlay } from "./DragDropOverlay";
+import { FileAttachmentDropdown } from "./FileAttachmentDropdown";
 import { showError, showExtraFilesToast } from "@/lib/toast";
 import { ChatInputControls } from "../ChatInputControls";
 import { ChatErrorBox } from "./ChatErrorBox";
 import { selectedComponentPreviewAtom } from "@/atoms/previewAtoms";
 import { SelectedComponentDisplay } from "./SelectedComponentDisplay";
+import { useCheckProblems } from "@/hooks/useCheckProblems";
+import { LexicalChatInput } from "./LexicalChatInput";
 
 const showTokenBarAtom = atom(false);
 
 export function ChatInput({ chatId }: { chatId?: number }) {
   const posthog = usePostHog();
   const [inputValue, setInputValue] = useAtom(chatInputValueAtom);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const { settings } = useSettings();
   const appId = useAtomValue(selectedAppIdAtom);
   const { refreshVersions } = useVersions(appId);
@@ -84,19 +85,18 @@ export function ChatInput({ chatId }: { chatId?: number }) {
   const [selectedComponent, setSelectedComponent] = useAtom(
     selectedComponentPreviewAtom,
   );
-
+  const { checkProblems } = useCheckProblems(appId);
   // Use the attachments hook
   const {
     attachments,
-    fileInputRef,
     isDraggingOver,
-    handleAttachmentClick,
-    handleFileChange,
+    handleFileSelect,
     removeAttachment,
     handleDragOver,
     handleDragLeave,
     handleDrop,
     clearAttachments,
+    handlePaste,
   } = useAttachments();
 
   // Use the hook to fetch the proposal
@@ -107,19 +107,6 @@ export function ChatInput({ chatId }: { chatId?: number }) {
     refreshProposal,
   } = useProposal(chatId);
   const { proposal, messageId } = proposalResult ?? {};
-
-  const adjustHeight = () => {
-    const textarea = textareaRef.current;
-    if (textarea) {
-      textarea.style.height = "0px";
-      const scrollHeight = textarea.scrollHeight;
-      textarea.style.height = `${scrollHeight + 4}px`;
-    }
-  };
-
-  useEffect(() => {
-    adjustHeight();
-  }, [inputValue]);
 
   useEffect(() => {
     if (error) {
@@ -135,13 +122,6 @@ export function ChatInput({ chatId }: { chatId?: number }) {
     const chat = await IpcClient.getInstance().getChat(chatId);
     setMessages(chat.messages);
   }, [chatId, setMessages]);
-
-  const handleKeyPress = (e: React.KeyboardEvent) => {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      handleSubmit();
-    }
-  };
 
   const handleSubmit = async () => {
     if (
@@ -206,6 +186,9 @@ export function ChatInput({ chatId }: { chatId?: number }) {
       setIsApproving(false);
       setIsPreviewOpen(true);
       refreshVersions();
+      if (settings?.enableAutoFixProblems) {
+        checkProblems();
+      }
 
       // Keep same as handleReject
       refreshProposal();
@@ -272,23 +255,25 @@ export function ChatInput({ chatId }: { chatId?: number }) {
           onDrop={handleDrop}
         >
           {/* Only render ChatInputActions if proposal is loaded */}
-          {proposal && proposalResult?.chatId === chatId && (
-            <ChatInputActions
-              proposal={proposal}
-              onApprove={handleApprove}
-              onReject={handleReject}
-              isApprovable={
-                !isProposalLoading &&
-                !!proposal &&
-                !!messageId &&
-                !isApproving &&
-                !isRejecting &&
-                !isStreaming
-              }
-              isApproving={isApproving}
-              isRejecting={isRejecting}
-            />
-          )}
+          {proposal &&
+            proposalResult?.chatId === chatId &&
+            settings.selectedChatMode !== "ask" && (
+              <ChatInputActions
+                proposal={proposal}
+                onApprove={handleApprove}
+                onReject={handleReject}
+                isApprovable={
+                  !isProposalLoading &&
+                  !!proposal &&
+                  !!messageId &&
+                  !isApproving &&
+                  !isRejecting &&
+                  !isStreaming
+                }
+                isApproving={isApproving}
+                isRejecting={isRejecting}
+              />
+            )}
 
           <SelectedComponentDisplay />
 
@@ -302,15 +287,13 @@ export function ChatInput({ chatId }: { chatId?: number }) {
           <DragDropOverlay isDraggingOver={isDraggingOver} />
 
           <div className="flex items-start space-x-2 ">
-            <textarea
-              ref={textareaRef}
+            <LexicalChatInput
               value={inputValue}
-              onChange={(e) => setInputValue(e.target.value)}
-              onKeyPress={handleKeyPress}
+              onChange={setInputValue}
+              onSubmit={handleSubmit}
+              onPaste={handlePaste}
               placeholder="Ask Dyad to build..."
-              className="flex-1 p-2 focus:outline-none overflow-y-auto min-h-[40px] max-h-[200px]"
-              style={{ resize: "none" }}
-              disabled={isStreaming}
+              excludeCurrentApp={true}
             />
 
             {isStreaming ? (
@@ -335,30 +318,10 @@ export function ChatInput({ chatId }: { chatId?: number }) {
           <div className="pl-2 pr-1 flex items-center justify-between pb-2">
             <div className="flex items-center">
               <ChatInputControls showContextFilesPicker={true} />
-              {/* File attachment button */}
-              <TooltipProvider>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      variant="ghost"
-                      onClick={handleAttachmentClick}
-                      disabled={isStreaming}
-                      title="Attach files"
-                      size="sm"
-                    >
-                      <Paperclip size={20} />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>Attach files</TooltipContent>
-                </Tooltip>
-              </TooltipProvider>
-              <input
-                type="file"
-                ref={fileInputRef}
-                onChange={handleFileChange}
-                className="hidden"
-                multiple
-                accept=".jpg,.jpeg,.png,.gif,.webp,.txt,.md,.js,.ts,.html,.css,.json,.csv"
+              {/* File attachment dropdown */}
+              <FileAttachmentDropdown
+                onFileSelect={handleFileSelect}
+                disabled={isStreaming}
               />
             </div>
 

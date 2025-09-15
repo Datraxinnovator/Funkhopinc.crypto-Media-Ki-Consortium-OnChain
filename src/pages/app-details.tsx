@@ -40,6 +40,7 @@ import { invalidateAppQuery } from "@/hooks/useLoadApp";
 import { useDebounce } from "@/hooks/useDebounce";
 import { useCheckName } from "@/hooks/useCheckName";
 import { AppUpgrades } from "@/components/AppUpgrades";
+import { CapacitorControls } from "@/components/CapacitorControls";
 
 export default function AppDetailsPage() {
   const navigate = useNavigate();
@@ -341,8 +342,11 @@ export default function AppDetailsPage() {
             Open in Chat
             <MessageCircle className="h-4 w-4" />
           </Button>
-          <GitHubConnector appId={appId} folderName={selectedApp.path} />
+          <div className="border border-gray-200 rounded-md p-4">
+            <GitHubConnector appId={appId} folderName={selectedApp.path} />
+          </div>
           {appId && <SupabaseConnector appId={appId} />}
+          {appId && <CapacitorControls appId={appId} />}
           <AppUpgrades appId={appId} />
         </div>
 

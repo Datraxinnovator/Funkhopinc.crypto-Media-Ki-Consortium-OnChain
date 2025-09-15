@@ -9,6 +9,7 @@ import type {
   AppOutput,
   Chat,
   ChatResponseEnd,
+  ChatProblemsEvent,
   CreateAppParams,
   CreateAppResult,
   ListAppsResponse,
@@ -35,7 +36,33 @@ import type {
   App,
   ComponentSelection,
   AppUpgrade,
+  ProblemReport,
+  EditAppFileReturnType,
+  GetAppEnvVarsParams,
+  SetAppEnvVarsParams,
+  ConnectToExistingVercelProjectParams,
+  IsVercelProjectAvailableResponse,
+  CreateVercelProjectParams,
+  VercelDeployment,
+  GetVercelDeploymentsParams,
+  DisconnectVercelProjectParams,
+  IsVercelProjectAvailableParams,
+  SaveVercelAccessTokenParams,
+  VercelProject,
+  UpdateChatParams,
+  FileAttachment,
+  CreateNeonProjectParams,
+  NeonProject,
+  GetNeonProjectParams,
+  GetNeonProjectResponse,
+  RevertVersionResponse,
+  RevertVersionParams,
+  RespondToAppInputParams,
+  PromptDto,
+  CreatePromptParamsDto,
+  UpdatePromptParamsDto,
 } from "./ipc_types";
+import type { Template } from "../shared/templates";
 import type { AppChatContext, ProposalResult } from "@/lib/schemas";
 import { showError } from "@/lib/toast";
 
@@ -65,7 +92,6 @@ export interface GitHubDeviceFlowErrorData {
 
 export interface DeepLinkData {
   type: string;
-  url?: string;
 }
 
 interface DeleteCustomModelParams {
@@ -78,10 +104,19 @@ export class IpcClient {
   private ipcRenderer: IpcRenderer;
   private chatStreams: Map<number, ChatStreamCallbacks>;
   private appStreams: Map<number, AppStreamCallbacks>;
+  private helpStreams: Map<
+    string,
+    {
+      onChunk: (delta: string) => void;
+      onEnd: () => void;
+      onError: (error: string) => void;
+    }
+  >;
   private constructor() {
     this.ipcRenderer = (window as any).electron.ipcRenderer as IpcRenderer;
     this.chatStreams = new Map();
     this.appStreams = new Map();
+    this.helpStreams = new Map();
     // Set up listeners for stream events
     this.ipcRenderer.on("chat:response:chunk", (data) => {
       if (
@@ -154,6 +189,48 @@ export class IpcClient {
         console.error("[IPC] Invalid error data received:", error);
       }
     });
+
+    // Help bot events
+    this.ipcRenderer.on("help:chat:response:chunk", (data) => {
+      if (
+        data &&
+        typeof data === "object" &&
+        "sessionId" in data &&
+        "delta" in data
+      ) {
+        const { sessionId, delta } = data as {
+          sessionId: string;
+          delta: string;
+        };
+        const callbacks = this.helpStreams.get(sessionId);
+        if (callbacks) callbacks.onChunk(delta);
+      }
+    });
+
+    this.ipcRenderer.on("help:chat:response:end", (data) => {
+      if (data && typeof data === "object" && "sessionId" in data) {
+        const { sessionId } = data as { sessionId: string };
+        const callbacks = this.helpStreams.get(sessionId);
+        if (callbacks) callbacks.onEnd();
+        this.helpStreams.delete(sessionId);
+      }
+    });
+    this.ipcRenderer.on("help:chat:response:error", (data) => {
+      if (
+        data &&
+        typeof data === "object" &&
+        "sessionId" in data &&
+        "error" in data
+      ) {
+        const { sessionId, error } = data as {
+          sessionId: string;
+          error: string;
+        };
+        const callbacks = this.helpStreams.get(sessionId);
+        if (callbacks) callbacks.onError(error);
+        this.helpStreams.delete(sessionId);
+      }
+    });
   }
 
   public static getInstance(): IpcClient {
@@ -161,6 +238,10 @@ export class IpcClient {
       IpcClient.instance = new IpcClient();
     }
     return IpcClient.instance;
+  }
+
+  public async restartDyad(): Promise<void> {
+    await this.ipcRenderer.invoke("restart-dyad");
   }
 
   public async reloadEnvPath(): Promise<void> {
@@ -174,6 +255,16 @@ export class IpcClient {
 
   public async getApp(appId: number): Promise<App> {
     return this.ipcRenderer.invoke("get-app", appId);
+  }
+
+  public async getAppEnvVars(
+    params: GetAppEnvVarsParams,
+  ): Promise<{ key: string; value: string }[]> {
+    return this.ipcRenderer.invoke("get-app-env-vars", params);
+  }
+
+  public async setAppEnvVars(params: SetAppEnvVarsParams): Promise<void> {
+    return this.ipcRenderer.invoke("set-app-env-vars", params);
   }
 
   public async getChat(chatId: number): Promise<Chat> {
@@ -214,8 +305,8 @@ export class IpcClient {
     appId: number,
     filePath: string,
     content: string,
-  ): Promise<void> {
-    await this.ipcRenderer.invoke("edit-app-file", {
+  ): Promise<EditAppFileReturnType> {
+    return this.ipcRenderer.invoke("edit-app-file", {
       appId,
       filePath,
       content,
@@ -229,10 +320,11 @@ export class IpcClient {
       selectedComponent: ComponentSelection | null;
       chatId: number;
       redo?: boolean;
-      attachments?: File[];
+      attachments?: FileAttachment[];
       onUpdate: (messages: Message[]) => void;
       onEnd: (response: ChatResponseEnd) => void;
       onError: (error: string) => void;
+      onProblems?: (problems: ChatProblemsEvent) => void;
     },
   ): void {
     const {
@@ -248,24 +340,28 @@ export class IpcClient {
 
     // Handle file attachments if provided
     if (attachments && attachments.length > 0) {
-      // Process each file and convert to base64
+      // Process each file attachment and convert to base64
       Promise.all(
-        attachments.map(async (file) => {
-          return new Promise<{ name: string; type: string; data: string }>(
-            (resolve, reject) => {
-              const reader = new FileReader();
-              reader.onload = () => {
-                resolve({
-                  name: file.name,
-                  type: file.type,
-                  data: reader.result as string,
-                });
-              };
-              reader.onerror = () =>
-                reject(new Error(`Failed to read file: ${file.name}`));
-              reader.readAsDataURL(file);
-            },
-          );
+        attachments.map(async (attachment) => {
+          return new Promise<{
+            name: string;
+            type: string;
+            data: string;
+            attachmentType: "upload-to-codebase" | "chat-context";
+          }>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => {
+              resolve({
+                name: attachment.file.name,
+                type: attachment.file.type,
+                data: reader.result as string,
+                attachmentType: attachment.type,
+              });
+            };
+            reader.onerror = () =>
+              reject(new Error(`Failed to read file: ${attachment.file.name}`));
+            reader.readAsDataURL(attachment.file);
+          });
         }),
       )
         .then((fileDataArray) => {
@@ -322,6 +418,10 @@ export class IpcClient {
     return this.ipcRenderer.invoke("create-chat", appId);
   }
 
+  public async updateChat(params: UpdateChatParams): Promise<void> {
+    return this.ipcRenderer.invoke("update-chat", params);
+  }
+
   public async deleteChat(chatId: number): Promise<void> {
     await this.ipcRenderer.invoke("delete-chat", chatId);
   }
@@ -372,6 +472,18 @@ export class IpcClient {
     }
   }
 
+  // Respond to an app input request (y/n prompts)
+  public async respondToAppInput(
+    params: RespondToAppInputParams,
+  ): Promise<void> {
+    try {
+      await this.ipcRenderer.invoke("respond-to-app-input", params);
+    } catch (error) {
+      showError(error);
+      throw error;
+    }
+  }
+
   // Get allow-listed environment variables
   public async getEnvVars(): Promise<Record<string, string | undefined>> {
     try {
@@ -397,17 +509,10 @@ export class IpcClient {
   }
 
   // Revert to a specific version
-  public async revertVersion({
-    appId,
-    previousVersionId,
-  }: {
-    appId: number;
-    previousVersionId: string;
-  }): Promise<void> {
-    await this.ipcRenderer.invoke("revert-version", {
-      appId,
-      previousVersionId,
-    });
+  public async revertVersion(
+    params: RevertVersionParams,
+  ): Promise<RevertVersionResponse> {
+    return this.ipcRenderer.invoke("revert-version", params);
   }
 
   // Checkout a specific version without creating a revert commit
@@ -554,6 +659,36 @@ export class IpcClient {
   // --- End GitHub Device Flow ---
 
   // --- GitHub Repo Management ---
+  public async listGithubRepos(): Promise<
+    { name: string; full_name: string; private: boolean }[]
+  > {
+    return this.ipcRenderer.invoke("github:list-repos");
+  }
+
+  public async getGithubRepoBranches(
+    owner: string,
+    repo: string,
+  ): Promise<{ name: string; commit: { sha: string } }[]> {
+    return this.ipcRenderer.invoke("github:get-repo-branches", {
+      owner,
+      repo,
+    });
+  }
+
+  public async connectToExistingGithubRepo(
+    owner: string,
+    repo: string,
+    branch: string,
+    appId: number,
+  ): Promise<void> {
+    await this.ipcRenderer.invoke("github:connect-existing-repo", {
+      owner,
+      repo,
+      branch,
+      appId,
+    });
+  }
+
   public async checkGithubRepoAvailable(
     org: string,
     repo: string,
@@ -568,25 +703,25 @@ export class IpcClient {
     org: string,
     repo: string,
     appId: number,
+    branch?: string,
   ): Promise<void> {
     await this.ipcRenderer.invoke("github:create-repo", {
       org,
       repo,
       appId,
+      branch,
     });
   }
 
   // Sync (push) local repo to GitHub
   public async syncGithubRepo(
     appId: number,
+    force?: boolean,
   ): Promise<{ success: boolean; error?: string }> {
-    try {
-      const result = await this.ipcRenderer.invoke("github:push", { appId });
-      return result as { success: boolean; error?: string };
-    } catch (error) {
-      showError(error);
-      throw error;
-    }
+    return this.ipcRenderer.invoke("github:push", {
+      appId,
+      force,
+    });
   }
 
   public async disconnectGithubRepo(appId: number): Promise<void> {
@@ -595,6 +730,51 @@ export class IpcClient {
     });
   }
   // --- End GitHub Repo Management ---
+
+  // --- Vercel Token Management ---
+  public async saveVercelAccessToken(
+    params: SaveVercelAccessTokenParams,
+  ): Promise<void> {
+    await this.ipcRenderer.invoke("vercel:save-token", params);
+  }
+  // --- End Vercel Token Management ---
+
+  // --- Vercel Project Management ---
+  public async listVercelProjects(): Promise<VercelProject[]> {
+    return this.ipcRenderer.invoke("vercel:list-projects", undefined);
+  }
+
+  public async connectToExistingVercelProject(
+    params: ConnectToExistingVercelProjectParams,
+  ): Promise<void> {
+    await this.ipcRenderer.invoke("vercel:connect-existing-project", params);
+  }
+
+  public async isVercelProjectAvailable(
+    params: IsVercelProjectAvailableParams,
+  ): Promise<IsVercelProjectAvailableResponse> {
+    return this.ipcRenderer.invoke("vercel:is-project-available", params);
+  }
+
+  public async createVercelProject(
+    params: CreateVercelProjectParams,
+  ): Promise<void> {
+    await this.ipcRenderer.invoke("vercel:create-project", params);
+  }
+
+  // Get Vercel Deployments
+  public async getVercelDeployments(
+    params: GetVercelDeploymentsParams,
+  ): Promise<VercelDeployment[]> {
+    return this.ipcRenderer.invoke("vercel:get-deployments", params);
+  }
+
+  public async disconnectVercelProject(
+    params: DisconnectVercelProjectParams,
+  ): Promise<void> {
+    await this.ipcRenderer.invoke("vercel:disconnect", params);
+  }
+  // --- End Vercel Project Management ---
 
   // Get the main app version
   public async getAppVersion(): Promise<string> {
@@ -678,6 +858,34 @@ export class IpcClient {
   }
 
   // --- End Supabase Management ---
+
+  // --- Neon Management ---
+  public async fakeHandleNeonConnect(): Promise<void> {
+    await this.ipcRenderer.invoke("neon:fake-connect");
+  }
+
+  public async createNeonProject(
+    params: CreateNeonProjectParams,
+  ): Promise<NeonProject> {
+    return this.ipcRenderer.invoke("neon:create-project", params);
+  }
+
+  public async getNeonProject(
+    params: GetNeonProjectParams,
+  ): Promise<GetNeonProjectResponse> {
+    return this.ipcRenderer.invoke("neon:get-project", params);
+  }
+
+  // --- End Neon Management ---
+
+  // --- Portal Management ---
+  public async portalMigrateCreate(params: {
+    appId: number;
+  }): Promise<{ output: string }> {
+    return this.ipcRenderer.invoke("portal:migrate-create", params);
+  }
+
+  // --- End Portal Management ---
 
   public async getSystemDebugInfo(): Promise<SystemDebugInfo> {
     return this.ipcRenderer.invoke("get-system-debug-info");
@@ -886,5 +1094,74 @@ export class IpcClient {
     upgradeId: string;
   }): Promise<void> {
     return this.ipcRenderer.invoke("execute-app-upgrade", params);
+  }
+
+  // Capacitor methods
+  public async isCapacitor(params: { appId: number }): Promise<boolean> {
+    return this.ipcRenderer.invoke("is-capacitor", params);
+  }
+
+  public async syncCapacitor(params: { appId: number }): Promise<void> {
+    return this.ipcRenderer.invoke("sync-capacitor", params);
+  }
+
+  public async openIos(params: { appId: number }): Promise<void> {
+    return this.ipcRenderer.invoke("open-ios", params);
+  }
+
+  public async openAndroid(params: { appId: number }): Promise<void> {
+    return this.ipcRenderer.invoke("open-android", params);
+  }
+
+  public async checkProblems(params: {
+    appId: number;
+  }): Promise<ProblemReport> {
+    return this.ipcRenderer.invoke("check-problems", params);
+  }
+
+  // Template methods
+  public async getTemplates(): Promise<Template[]> {
+    return this.ipcRenderer.invoke("get-templates");
+  }
+
+  // --- Prompts Library ---
+  public async listPrompts(): Promise<PromptDto[]> {
+    return this.ipcRenderer.invoke("prompts:list");
+  }
+
+  public async createPrompt(params: CreatePromptParamsDto): Promise<PromptDto> {
+    return this.ipcRenderer.invoke("prompts:create", params);
+  }
+
+  public async updatePrompt(params: UpdatePromptParamsDto): Promise<void> {
+    await this.ipcRenderer.invoke("prompts:update", params);
+  }
+
+  public async deletePrompt(id: number): Promise<void> {
+    await this.ipcRenderer.invoke("prompts:delete", id);
+  }
+
+  // --- Help bot ---
+  public startHelpChat(
+    sessionId: string,
+    message: string,
+    options: {
+      onChunk: (delta: string) => void;
+      onEnd: () => void;
+      onError: (error: string) => void;
+    },
+  ): void {
+    this.helpStreams.set(sessionId, options);
+    this.ipcRenderer
+      .invoke("help:chat:start", { sessionId, message })
+      .catch((err) => {
+        this.helpStreams.delete(sessionId);
+        showError(err);
+        options.onError(String(err));
+      });
+  }
+
+  public cancelHelpChat(sessionId: string): void {
+    this.ipcRenderer.invoke("help:chat:cancel", sessionId).catch(() => {});
   }
 }

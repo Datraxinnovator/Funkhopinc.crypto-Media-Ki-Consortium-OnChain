@@ -58,8 +58,10 @@ testSkipIfWindows("upgrade app to select component", async ({ po }) => {
   await po.importApp("select-component");
   await po.getTitleBarAppNameButton().click();
   await po.clickAppUpgradeButton({ upgradeId: "component-tagger" });
-  await po.expectNoAppUpgrades();
-  await po.snapshotAppFiles();
+  await po.expectAppUpgradeButtonIsNotVisible({
+    upgradeId: "component-tagger",
+  });
+  await po.snapshotAppFiles({ name: "app-upgraded" });
   await po.clickOpenInChatButton();
   // There should be another version from the upgrade being committed.
   await expect(po.page.getByText("Version 2")).toBeVisible();
@@ -79,10 +81,7 @@ testSkipIfWindows("upgrade app to select component", async ({ po }) => {
 testSkipIfWindows("select component next.js", async ({ po }) => {
   await po.setUp();
 
-  // Select Next.js template
-  await po.goToHubTab();
-  await po.selectTemplate("Next.js Template");
-  await po.goToAppsTab();
+  await po.goToHubAndSelectTemplate("Next.js Template");
 
   await po.sendPrompt("tc=basic");
   await po.clickTogglePreviewPanel();

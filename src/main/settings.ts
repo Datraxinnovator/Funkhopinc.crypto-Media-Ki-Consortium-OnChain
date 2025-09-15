@@ -4,6 +4,11 @@ import { getUserDataPath } from "../paths/paths";
 import { UserSettingsSchema, type UserSettings, Secret } from "../lib/schemas";
 import { safeStorage } from "electron";
 import { v4 as uuidv4 } from "uuid";
+import log from "electron-log";
+import { DEFAULT_TEMPLATE_ID } from "@/shared/templates";
+import { IS_TEST_BUILD } from "@/ipc/utils/test_utils";
+
+const logger = log.scope("settings");
 
 // IF YOU NEED TO UPDATE THIS, YOU'RE PROBABLY DOING SOMETHING WRONG!
 // Need to maintain backwards compatibility!
@@ -19,11 +24,16 @@ const DEFAULT_SETTINGS: UserSettings = {
   experiments: {},
   enableProLazyEditsMode: true,
   enableProSmartFilesContextMode: true,
+  selectedChatMode: "build",
+  enableAutoFixProblems: false,
+  enableAutoUpdate: true,
+  releaseChannel: "stable",
+  selectedTemplateId: DEFAULT_TEMPLATE_ID,
 };
 
 const SETTINGS_FILE = "user-settings.json";
 
-function getSettingsFilePath(): string {
+export function getSettingsFilePath(): string {
   return path.join(getUserDataPath(), SETTINGS_FILE);
 }
 
@@ -60,10 +70,38 @@ export function readSettings(): UserSettings {
         }
       }
     }
+    const neon = combinedSettings.neon;
+    if (neon) {
+      if (neon.refreshToken) {
+        const encryptionType = neon.refreshToken.encryptionType;
+        if (encryptionType) {
+          neon.refreshToken = {
+            value: decrypt(neon.refreshToken),
+            encryptionType,
+          };
+        }
+      }
+      if (neon.accessToken) {
+        const encryptionType = neon.accessToken.encryptionType;
+        if (encryptionType) {
+          neon.accessToken = {
+            value: decrypt(neon.accessToken),
+            encryptionType,
+          };
+        }
+      }
+    }
     if (combinedSettings.githubAccessToken) {
       const encryptionType = combinedSettings.githubAccessToken.encryptionType;
       combinedSettings.githubAccessToken = {
         value: decrypt(combinedSettings.githubAccessToken),
+        encryptionType,
+      };
+    }
+    if (combinedSettings.vercelAccessToken) {
+      const encryptionType = combinedSettings.vercelAccessToken.encryptionType;
+      combinedSettings.vercelAccessToken = {
+        value: decrypt(combinedSettings.vercelAccessToken),
         encryptionType,
       };
     }
@@ -83,7 +121,7 @@ export function readSettings(): UserSettings {
 
     return validatedSettings;
   } catch (error) {
-    console.error("Error reading settings:", error);
+    logger.error("Error reading settings:", error);
     return DEFAULT_SETTINGS;
   }
 }
@@ -98,6 +136,11 @@ export function writeSettings(settings: Partial<UserSettings>): void {
         newSettings.githubAccessToken.value,
       );
     }
+    if (newSettings.vercelAccessToken) {
+      newSettings.vercelAccessToken = encrypt(
+        newSettings.vercelAccessToken.value,
+      );
+    }
     if (newSettings.supabase) {
       if (newSettings.supabase.accessToken) {
         newSettings.supabase.accessToken = encrypt(
@@ -107,6 +150,18 @@ export function writeSettings(settings: Partial<UserSettings>): void {
       if (newSettings.supabase.refreshToken) {
         newSettings.supabase.refreshToken = encrypt(
           newSettings.supabase.refreshToken.value,
+        );
+      }
+    }
+    if (newSettings.neon) {
+      if (newSettings.neon.accessToken) {
+        newSettings.neon.accessToken = encrypt(
+          newSettings.neon.accessToken.value,
+        );
+      }
+      if (newSettings.neon.refreshToken) {
+        newSettings.neon.refreshToken = encrypt(
+          newSettings.neon.refreshToken.value,
         );
       }
     }
@@ -120,12 +175,12 @@ export function writeSettings(settings: Partial<UserSettings>): void {
     const validatedSettings = UserSettingsSchema.parse(newSettings);
     fs.writeFileSync(filePath, JSON.stringify(validatedSettings, null, 2));
   } catch (error) {
-    console.error("Error writing settings:", error);
+    logger.error("Error writing settings:", error);
   }
 }
 
 export function encrypt(data: string): Secret {
-  if (safeStorage.isEncryptionAvailable()) {
+  if (safeStorage.isEncryptionAvailable() && !IS_TEST_BUILD) {
     return {
       value: safeStorage.encryptString(data).toString("base64"),
       encryptionType: "electron-safe-storage",

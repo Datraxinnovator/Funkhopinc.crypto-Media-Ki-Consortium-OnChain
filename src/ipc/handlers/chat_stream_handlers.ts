@@ -1,5 +1,13 @@
+import { v4 as uuidv4 } from "uuid";
 import { ipcMain } from "electron";
-import { CoreMessage, TextPart, ImagePart, streamText } from "ai";
+import {
+  ModelMessage,
+  TextPart,
+  ImagePart,
+  streamText,
+  ToolSet,
+  TextStreamPart,
+} from "ai";
 import { db } from "../../db";
 import { chats, messages } from "../../db/schema";
 import { and, eq, isNull } from "drizzle-orm";
@@ -14,23 +22,23 @@ import {
 import { getDyadAppPath } from "../../paths/paths";
 import { readSettings } from "../../main/settings";
 import type { ChatResponseEnd, ChatStreamParams } from "../ipc_types";
-import { extractCodebase } from "../../utils/codebase";
+import { extractCodebase, readFileWithCache } from "../../utils/codebase";
 import { processFullResponseActions } from "../processors/response_processor";
 import { streamTestResponse } from "./testing_chat_handlers";
 import { getTestResponse } from "./testing_chat_handlers";
-import { getModelClient } from "../utils/get_model_client";
+import { getModelClient, ModelClient } from "../utils/get_model_client";
 import log from "electron-log";
 import {
   getSupabaseContext,
   getSupabaseClientCode,
 } from "../../supabase_admin/supabase_context";
 import { SUMMARIZE_CHAT_SYSTEM_PROMPT } from "../../prompts/summarize_chat_system_prompt";
-import * as fs from "fs";
+import fs from "node:fs";
 import * as path from "path";
 import * as os from "os";
 import * as crypto from "crypto";
 import { readFile, writeFile, unlink } from "fs/promises";
-import { getMaxTokens } from "../utils/token_utils";
+import { getMaxTokens, getTemperature } from "../utils/token_utils";
 import { MAX_CHAT_TURNS_IN_CONTEXT } from "@/constants/settings_constants";
 import { validateChatContext } from "../utils/context_paths_utils";
 import { GoogleGenerativeAIProviderOptions } from "@ai-sdk/google";
@@ -38,6 +46,26 @@ import { GoogleGenerativeAIProviderOptions } from "@ai-sdk/google";
 import { getExtraProviderOptions } from "../utils/thinking_utils";
 
 import { safeSend } from "../utils/safe_sender";
+import { cleanFullResponse } from "../utils/cleanFullResponse";
+import { generateProblemReport } from "../processors/tsc";
+import { createProblemFixPrompt } from "@/shared/problem_prompt";
+import { AsyncVirtualFileSystem } from "../../../shared/VirtualFilesystem";
+import {
+  getDyadAddDependencyTags,
+  getDyadWriteTags,
+  getDyadDeleteTags,
+  getDyadRenameTags,
+} from "../utils/dyad_tag_parser";
+import { fileExists } from "../utils/file_utils";
+import { FileUploadsState } from "../utils/file_uploads_state";
+import { OpenAIResponsesProviderOptions } from "@ai-sdk/openai";
+import { extractMentionedAppsCodebases } from "../utils/mention_apps";
+import { parseAppMentions } from "@/shared/parse_mention_apps";
+import { prompts as promptsTable } from "../../db/schema";
+import { inArray } from "drizzle-orm";
+import { replacePromptReference } from "../utils/replacePromptReference";
+
+type AsyncIterableStream<T> = AsyncIterable<T> & ReadableStream<T>;
 
 const logger = log.scope("chat_stream_handlers");
 
@@ -67,14 +95,82 @@ async function isTextFile(filePath: string): Promise<boolean> {
   return TEXT_FILE_EXTENSIONS.includes(ext);
 }
 
+function escapeXml(unsafe: string): string {
+  return unsafe
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
 // Ensure the temp directory exists
 if (!fs.existsSync(TEMP_DIR)) {
   fs.mkdirSync(TEMP_DIR, { recursive: true });
 }
 
+// Helper function to process stream chunks
+async function processStreamChunks({
+  fullStream,
+  fullResponse,
+  abortController,
+  chatId,
+  processResponseChunkUpdate,
+}: {
+  fullStream: AsyncIterableStream<TextStreamPart<ToolSet>>;
+  fullResponse: string;
+  abortController: AbortController;
+  chatId: number;
+  processResponseChunkUpdate: (params: {
+    fullResponse: string;
+  }) => Promise<string>;
+}): Promise<{ fullResponse: string; incrementalResponse: string }> {
+  let incrementalResponse = "";
+  let inThinkingBlock = false;
+
+  for await (const part of fullStream) {
+    let chunk = "";
+    if (part.type === "text-delta") {
+      if (inThinkingBlock) {
+        chunk = "</think>";
+        inThinkingBlock = false;
+      }
+      chunk += part.text;
+    } else if (part.type === "reasoning-delta") {
+      if (!inThinkingBlock) {
+        chunk = "<think>";
+        inThinkingBlock = true;
+      }
+
+      chunk += escapeDyadTags(part.text);
+    }
+
+    if (!chunk) {
+      continue;
+    }
+
+    fullResponse += chunk;
+    incrementalResponse += chunk;
+    fullResponse = cleanFullResponse(fullResponse);
+    fullResponse = await processResponseChunkUpdate({
+      fullResponse,
+    });
+
+    // If the stream was aborted, exit early
+    if (abortController.signal.aborted) {
+      logger.log(`Stream for chat ${chatId} was aborted`);
+      break;
+    }
+  }
+
+  return { fullResponse, incrementalResponse };
+}
+
 export function registerChatStreamHandlers() {
   ipcMain.handle("chat:stream", async (event, req: ChatStreamParams) => {
     try {
+      const fileUploadsState = FileUploadsState.getInstance();
+      fileUploadsState.initialize({ chatId: req.chatId });
+
       // Create an AbortController for this stream
       const abortController = new AbortController();
       activeStreams.set(req.chatId, abortController);
@@ -135,7 +231,7 @@ export function registerChatStreamHandlers() {
       if (req.attachments && req.attachments.length > 0) {
         attachmentInfo = "\n\nAttachments:\n";
 
-        for (const attachment of req.attachments) {
+        for (const [index, attachment] of req.attachments.entries()) {
           // Generate a unique filename
           const hash = crypto
             .createHash("md5")
@@ -150,15 +246,30 @@ export function registerChatStreamHandlers() {
 
           await writeFile(filePath, Buffer.from(base64Data, "base64"));
           attachmentPaths.push(filePath);
-          attachmentInfo += `- ${attachment.name} (${attachment.type})\n`;
-          // If it's a text-based file, try to include the content
-          if (await isTextFile(filePath)) {
-            try {
-              attachmentInfo += `<dyad-text-attachment filename="${attachment.name}" type="${attachment.type}" path="${filePath}">
-              </dyad-text-attachment>
-              \n\n`;
-            } catch (err) {
-              logger.error(`Error reading file content: ${err}`);
+
+          if (attachment.attachmentType === "upload-to-codebase") {
+            // For upload-to-codebase, create a unique file ID and store the mapping
+            const fileId = `DYAD_ATTACHMENT_${index}`;
+
+            fileUploadsState.addFileUpload(fileId, {
+              filePath,
+              originalName: attachment.name,
+            });
+
+            // Add instruction for AI to use dyad-write tag
+            attachmentInfo += `\n\nFile to upload to codebase: ${attachment.name} (file id: ${fileId})\n`;
+          } else {
+            // For chat-context, use the existing logic
+            attachmentInfo += `- ${attachment.name} (${attachment.type})\n`;
+            // If it's a text-based file, try to include the content
+            if (await isTextFile(filePath)) {
+              try {
+                attachmentInfo += `<dyad-text-attachment filename="${attachment.name}" type="${attachment.type}" path="${filePath}">
+                </dyad-text-attachment>
+                \n\n`;
+              } catch (err) {
+                logger.error(`Error reading file content: ${err}`);
+              }
             }
           }
         }
@@ -166,6 +277,26 @@ export function registerChatStreamHandlers() {
 
       // Add user message to database with attachment info
       let userPrompt = req.prompt + (attachmentInfo ? attachmentInfo : "");
+      // Inline referenced prompt contents for mentions like @prompt:<id>
+      try {
+        const matches = Array.from(userPrompt.matchAll(/@prompt:(\d+)/g));
+        if (matches.length > 0) {
+          const ids = Array.from(new Set(matches.map((m) => Number(m[1]))));
+          const referenced = await db
+            .select()
+            .from(promptsTable)
+            .where(inArray(promptsTable.id, ids));
+          if (referenced.length > 0) {
+            const promptsMap: Record<number, string> = {};
+            for (const p of referenced) {
+              promptsMap[p.id] = p.content;
+            }
+            userPrompt = replacePromptReference(userPrompt, promptsMap);
+          }
+        }
+      } catch (e) {
+        logger.error("Failed to inline referenced prompts:", e);
+      }
       if (req.selectedComponent) {
         let componentSnippet = "[component snippet not available]";
         try {
@@ -258,37 +389,55 @@ ${componentSnippet}
           abortController,
           updatedChat,
         );
-        fullResponse = cleanThinkingByEscapingDyadTags(fullResponse);
       } else {
         // Normal AI processing for non-test prompts
         const settings = readSettings();
 
-        // Extract codebase information if app is associated with the chat
-        let codebaseInfo = "";
-        let files: { path: string; content: string }[] = [];
-        if (updatedChat.app) {
-          const appPath = getDyadAppPath(updatedChat.app.path);
-          try {
-            const out = await extractCodebase({
-              appPath,
-              chatContext: req.selectedComponent
-                ? {
-                    contextPaths: [
-                      {
-                        globPath: req.selectedComponent.relativePath,
-                      },
-                    ],
-                    smartContextAutoIncludes: [],
-                  }
-                : validateChatContext(updatedChat.app.chatContext),
-            });
-            codebaseInfo = out.formattedOutput;
-            files = out.files;
-            logger.log(`Extracted codebase information from ${appPath}`);
-          } catch (error) {
-            logger.error("Error extracting codebase:", error);
-          }
+        const appPath = getDyadAppPath(updatedChat.app.path);
+        const chatContext = req.selectedComponent
+          ? {
+              contextPaths: [
+                {
+                  globPath: req.selectedComponent.relativePath,
+                },
+              ],
+              smartContextAutoIncludes: [],
+            }
+          : validateChatContext(updatedChat.app.chatContext);
+
+        // Parse app mentions from the prompt
+        const mentionedAppNames = parseAppMentions(req.prompt);
+
+        // Extract codebase for current app
+        const { formattedOutput: codebaseInfo, files } = await extractCodebase({
+          appPath,
+          chatContext,
+        });
+
+        // Extract codebases for mentioned apps
+        const mentionedAppsCodebases = await extractMentionedAppsCodebases(
+          mentionedAppNames,
+          updatedChat.app.id, // Exclude current app
+        );
+
+        // Combine current app codebase with mentioned apps' codebases
+        let otherAppsCodebaseInfo = "";
+        if (mentionedAppsCodebases.length > 0) {
+          const mentionedAppsSection = mentionedAppsCodebases
+            .map(
+              ({ appName, codebaseInfo }) =>
+                `\n\n=== Referenced App: ${appName} ===\n${codebaseInfo}`,
+            )
+            .join("");
+
+          otherAppsCodebaseInfo = mentionedAppsSection;
+
+          logger.log(
+            `Added ${mentionedAppsCodebases.length} mentioned app codebases`,
+          );
         }
+
+        logger.log(`Extracted codebase information from ${appPath}`);
         logger.log(
           "codebaseInfo: length",
           codebaseInfo.length,
@@ -347,7 +496,17 @@ ${componentSnippet}
 
         let systemPrompt = constructSystemPrompt({
           aiRules: await readAiRules(getDyadAppPath(updatedChat.app.path)),
+          chatMode: settings.selectedChatMode,
         });
+
+        // Add information about mentioned apps if any
+        if (otherAppsCodebaseInfo) {
+          const mentionedAppsList = mentionedAppsCodebases
+            .map(({ appName }) => appName)
+            .join(", ");
+
+          systemPrompt += `\n\n# Referenced Apps\nThe user has mentioned the following apps in their prompt: ${mentionedAppsList}. Their codebases have been included in the context for your reference. When referring to these apps, you can understand their structure and code to provide better assistance, however you should NOT edit the files in these referenced apps. The referenced apps are NOT part of the current app and are READ-ONLY.`;
+        }
         if (
           updatedChat.app?.supabaseProjectId &&
           settings.supabase?.accessToken?.value
@@ -359,7 +518,10 @@ ${componentSnippet}
             (await getSupabaseContext({
               supabaseProjectId: updatedChat.app.supabaseProjectId,
             }));
-        } else {
+        } else if (
+          // Neon projects don't need Supabase.
+          !updatedChat.app?.neonProjectId
+        ) {
           systemPrompt += "\n\n" + SUPABASE_NOT_AVAILABLE_SYSTEM_PROMPT;
         }
         const isSummarizeIntent = req.prompt.startsWith(
@@ -376,10 +538,35 @@ ${componentSnippet}
             attachment.type.startsWith("image/"),
           );
 
-        if (hasImageAttachments) {
+        const hasUploadedAttachments =
+          req.attachments &&
+          req.attachments.some(
+            (attachment) => attachment.attachmentType === "upload-to-codebase",
+          );
+        // If there's mixed attachments (e.g. some upload to codebase attachments and some upload images as chat context attachemnts)
+        // we will just include the file upload system prompt, otherwise the AI gets confused and doesn't reliably
+        // print out the dyad-write tags.
+        // Usually, AI models will want to use the image as reference to generate code (e.g. UI mockups) anyways, so
+        // it's not that critical to include the image analysis instructions.
+        if (hasUploadedAttachments) {
+          systemPrompt += `
+  
+When files are attached to this conversation, upload them to the codebase using this exact format:
+
+<dyad-write path="path/to/destination/filename.ext" description="Upload file to codebase">
+DYAD_ATTACHMENT_X
+</dyad-write>
+
+Example for file with id of DYAD_ATTACHMENT_0:
+<dyad-write path="src/components/Button.jsx" description="Upload file to codebase">
+DYAD_ATTACHMENT_0
+</dyad-write>
+
+  `;
+        } else if (hasImageAttachments) {
           systemPrompt += `
 
-# Image Analysis Capabilities
+# Image Analysis Instructions
 This conversation includes one or more image attachments. When the user uploads images:
 1. If the user explicitly asks for analysis, description, or information about the image, please analyze the image content.
 2. Describe what you see in the image if asked.
@@ -395,7 +582,7 @@ This conversation includes one or more image attachments. When the user uploads 
           : ([
               {
                 role: "user",
-                content: "This is my codebase. " + codebaseInfo,
+                content: createCodebasePrompt(codebaseInfo),
               },
               {
                 role: "assistant",
@@ -403,14 +590,31 @@ This conversation includes one or more image attachments. When the user uploads 
               },
             ] as const);
 
-        let chatMessages: CoreMessage[] = [
+        const otherCodebasePrefix = otherAppsCodebaseInfo
+          ? ([
+              {
+                role: "user",
+                content: createOtherAppsCodebasePrompt(otherAppsCodebaseInfo),
+              },
+              {
+                role: "assistant",
+                content: "OK.",
+              },
+            ] as const)
+          : [];
+
+        let chatMessages: ModelMessage[] = [
           ...codebasePrefix,
+          ...otherCodebasePrefix,
           ...limitedMessageHistory.map((msg) => ({
             role: msg.role as "user" | "assistant" | "system",
             // Why remove thinking tags?
             // Thinking tags are generally not critical for the context
             // and eats up extra tokens.
-            content: removeThinkingTags(msg.content),
+            content:
+              settings.selectedChatMode === "ask"
+                ? removeDyadTags(removeNonEssentialTags(msg.content))
+                : removeNonEssentialTags(msg.content),
           })),
         ];
 
@@ -442,115 +646,287 @@ This conversation includes one or more image attachments. When the user uploads 
               role: "user",
               content:
                 "Summarize the following chat: " +
-                formatMessages(previousChat?.messages ?? []),
-            } satisfies CoreMessage,
+                formatMessagesForSummary(previousChat?.messages ?? []),
+            } satisfies ModelMessage,
           ];
         }
 
-        // When calling streamText, the messages need to be properly formatted for mixed content
-        const { fullStream } = streamText({
-          maxTokens: await getMaxTokens(settings.selectedModel),
-          temperature: 0,
-          maxRetries: 2,
-          model: modelClient.model,
-          providerOptions: {
-            "dyad-gateway": getExtraProviderOptions(
-              modelClient.builtinProviderId,
-            ),
-            google: {
-              thinkingConfig: {
-                includeThoughts: true,
-              },
-            } satisfies GoogleGenerativeAIProviderOptions,
-          },
-          system: systemPrompt,
-          messages: chatMessages.filter((m) => m.content),
-          onError: (error: any) => {
-            logger.error("Error streaming text:", error);
-            let errorMessage = (error as any)?.error?.message;
-            const responseBody = error?.error?.responseBody;
-            if (errorMessage && responseBody) {
-              errorMessage += "\n\nDetails: " + responseBody;
-            }
-            const message = errorMessage || JSON.stringify(error);
-            event.sender.send(
-              "chat:response:error",
-              `Sorry, there was an error from the AI: ${message}`,
+        const simpleStreamText = async ({
+          chatMessages,
+          modelClient,
+        }: {
+          chatMessages: ModelMessage[];
+          modelClient: ModelClient;
+        }) => {
+          const dyadRequestId = uuidv4();
+          if (isEngineEnabled) {
+            logger.log(
+              "sending AI request to engine with request id:",
+              dyadRequestId,
             );
-            // Clean up the abort controller
-            activeStreams.delete(req.chatId);
-          },
-          abortSignal: abortController.signal,
+          } else {
+            logger.log("sending AI request");
+          }
+          return streamText({
+            maxOutputTokens: await getMaxTokens(settings.selectedModel),
+            temperature: await getTemperature(settings.selectedModel),
+            maxRetries: 2,
+            model: modelClient.model,
+            providerOptions: {
+              "dyad-engine": {
+                dyadRequestId,
+              },
+              "dyad-gateway": getExtraProviderOptions(
+                modelClient.builtinProviderId,
+                settings,
+              ),
+              google: {
+                thinkingConfig: {
+                  includeThoughts: true,
+                },
+              } satisfies GoogleGenerativeAIProviderOptions,
+              openai: {
+                reasoningSummary: "auto",
+              } satisfies OpenAIResponsesProviderOptions,
+            },
+            system: systemPrompt,
+            messages: chatMessages.filter((m) => m.content),
+            onError: (error: any) => {
+              logger.error("Error streaming text:", error);
+              let errorMessage = (error as any)?.error?.message;
+              const responseBody = error?.error?.responseBody;
+              if (errorMessage && responseBody) {
+                errorMessage += "\n\nDetails: " + responseBody;
+              }
+              const message = errorMessage || JSON.stringify(error);
+              const requestIdPrefix = isEngineEnabled
+                ? `[Request ID: ${dyadRequestId}] `
+                : "";
+              event.sender.send(
+                "chat:response:error",
+                `Sorry, there was an error from the AI: ${requestIdPrefix}${message}`,
+              );
+              // Clean up the abort controller
+              activeStreams.delete(req.chatId);
+            },
+            abortSignal: abortController.signal,
+          });
+        };
+
+        const processResponseChunkUpdate = async ({
+          fullResponse,
+        }: {
+          fullResponse: string;
+        }) => {
+          if (
+            fullResponse.includes("$$SUPABASE_CLIENT_CODE$$") &&
+            updatedChat.app?.supabaseProjectId
+          ) {
+            const supabaseClientCode = await getSupabaseClientCode({
+              projectId: updatedChat.app?.supabaseProjectId,
+            });
+            fullResponse = fullResponse.replace(
+              "$$SUPABASE_CLIENT_CODE$$",
+              supabaseClientCode,
+            );
+          }
+          // Store the current partial response
+          partialResponses.set(req.chatId, fullResponse);
+
+          // Update the placeholder assistant message content in the messages array
+          const currentMessages = [...updatedChat.messages];
+          if (
+            currentMessages.length > 0 &&
+            currentMessages[currentMessages.length - 1].role === "assistant"
+          ) {
+            currentMessages[currentMessages.length - 1].content = fullResponse;
+          }
+
+          // Update the assistant message in the database
+          safeSend(event.sender, "chat:response:chunk", {
+            chatId: req.chatId,
+            messages: currentMessages,
+          });
+          return fullResponse;
+        };
+
+        // When calling streamText, the messages need to be properly formatted for mixed content
+        const { fullStream } = await simpleStreamText({
+          chatMessages,
+          modelClient,
         });
 
         // Process the stream as before
-        let inThinkingBlock = false;
         try {
-          for await (const part of fullStream) {
-            let chunk = "";
-            if (part.type === "text-delta") {
-              if (inThinkingBlock) {
-                chunk = "</think>";
-                inThinkingBlock = false;
-              }
-              chunk += part.textDelta;
-            } else if (part.type === "reasoning") {
-              if (!inThinkingBlock) {
-                chunk = "<think>";
-                inThinkingBlock = true;
-              }
-              // Escape dyad tags in reasoning content
-              // We are replacing the opening tag with a look-alike character
-              // to avoid issues where thinking content includes dyad tags
-              // and are mishandled by:
-              // 1. FE markdown parser
-              // 2. Main process response processor
-              chunk += part.textDelta
-                .replace(/<dyad/g, "＜dyad")
-                .replace(/<\/dyad/g, "＜/dyad");
-            }
+          const result = await processStreamChunks({
+            fullStream,
+            fullResponse,
+            abortController,
+            chatId: req.chatId,
+            processResponseChunkUpdate,
+          });
+          fullResponse = result.fullResponse;
 
-            if (!chunk) {
-              continue;
-            }
-
-            fullResponse += chunk;
-
-            if (
-              fullResponse.includes("$$SUPABASE_CLIENT_CODE$$") &&
-              updatedChat.app?.supabaseProjectId
+          if (
+            !abortController.signal.aborted &&
+            settings.selectedChatMode !== "ask" &&
+            hasUnclosedDyadWrite(fullResponse)
+          ) {
+            let continuationAttempts = 0;
+            while (
+              hasUnclosedDyadWrite(fullResponse) &&
+              continuationAttempts < 2 &&
+              !abortController.signal.aborted
             ) {
-              const supabaseClientCode = await getSupabaseClientCode({
-                projectId: updatedChat.app?.supabaseProjectId,
-              });
-              fullResponse = fullResponse.replace(
-                "$$SUPABASE_CLIENT_CODE$$",
-                supabaseClientCode,
+              logger.warn(
+                `Received unclosed dyad-write tag, attempting to continue, attempt #${continuationAttempts + 1}`,
               );
+              continuationAttempts++;
+
+              const { fullStream: contStream } = await simpleStreamText({
+                // Build messages: replay history then pre-fill assistant with current partial.
+                chatMessages: [
+                  ...chatMessages,
+                  { role: "assistant", content: fullResponse },
+                ],
+                modelClient,
+              });
+              for await (const part of contStream) {
+                // If the stream was aborted, exit early
+                if (abortController.signal.aborted) {
+                  logger.log(`Stream for chat ${req.chatId} was aborted`);
+                  break;
+                }
+                if (part.type !== "text-delta") continue; // ignore reasoning for continuation
+                fullResponse += part.text;
+                fullResponse = cleanFullResponse(fullResponse);
+                fullResponse = await processResponseChunkUpdate({
+                  fullResponse,
+                });
+              }
             }
-            // Store the current partial response
-            partialResponses.set(req.chatId, fullResponse);
+          }
+          const addDependencies = getDyadAddDependencyTags(fullResponse);
+          if (
+            !abortController.signal.aborted &&
+            // If there are dependencies, we don't want to auto-fix problems
+            // because there's going to be type errors since the packages aren't
+            // installed yet.
+            addDependencies.length === 0 &&
+            settings.enableAutoFixProblems &&
+            settings.selectedChatMode !== "ask"
+          ) {
+            try {
+              // IF auto-fix is enabled
+              let problemReport = await generateProblemReport({
+                fullResponse,
+                appPath: getDyadAppPath(updatedChat.app.path),
+              });
 
-            // Update the placeholder assistant message content in the messages array
-            const currentMessages = [...updatedChat.messages];
-            if (
-              currentMessages.length > 0 &&
-              currentMessages[currentMessages.length - 1].role === "assistant"
-            ) {
-              currentMessages[currentMessages.length - 1].content =
-                fullResponse;
-            }
+              let autoFixAttempts = 0;
+              const originalFullResponse = fullResponse;
+              const previousAttempts: ModelMessage[] = [];
+              while (
+                problemReport.problems.length > 0 &&
+                autoFixAttempts < 2 &&
+                !abortController.signal.aborted
+              ) {
+                fullResponse += `<dyad-problem-report summary="${problemReport.problems.length} problems">
+${problemReport.problems
+  .map(
+    (problem) =>
+      `<problem file="${escapeXml(problem.file)}" line="${problem.line}" column="${problem.column}" code="${problem.code}">${escapeXml(problem.message)}</problem>`,
+  )
+  .join("\n")}
+</dyad-problem-report>`;
 
-            // Update the assistant message in the database
-            safeSend(event.sender, "chat:response:chunk", {
-              chatId: req.chatId,
-              messages: currentMessages,
-            });
+                logger.info(
+                  `Attempting to auto-fix problems, attempt #${autoFixAttempts + 1}`,
+                );
+                autoFixAttempts++;
+                const problemFixPrompt = createProblemFixPrompt(problemReport);
 
-            // If the stream was aborted, exit early
-            if (abortController.signal.aborted) {
-              logger.log(`Stream for chat ${req.chatId} was aborted`);
-              break;
+                const virtualFileSystem = new AsyncVirtualFileSystem(
+                  getDyadAppPath(updatedChat.app.path),
+                  {
+                    fileExists: (fileName: string) => fileExists(fileName),
+                    readFile: (fileName: string) => readFileWithCache(fileName),
+                  },
+                );
+                const writeTags = getDyadWriteTags(fullResponse);
+                const renameTags = getDyadRenameTags(fullResponse);
+                const deletePaths = getDyadDeleteTags(fullResponse);
+                virtualFileSystem.applyResponseChanges({
+                  deletePaths,
+                  renameTags,
+                  writeTags,
+                });
+
+                const { formattedOutput: codebaseInfo, files } =
+                  await extractCodebase({
+                    appPath,
+                    chatContext,
+                    virtualFileSystem,
+                  });
+                const { modelClient } = await getModelClient(
+                  settings.selectedModel,
+                  settings,
+                  files,
+                );
+
+                const { fullStream } = await simpleStreamText({
+                  modelClient,
+                  chatMessages: [
+                    ...chatMessages.map((msg, index) => {
+                      if (
+                        index === 0 &&
+                        msg.role === "user" &&
+                        typeof msg.content === "string" &&
+                        msg.content.startsWith(CODEBASE_PROMPT_PREFIX)
+                      ) {
+                        return {
+                          role: "user",
+                          content: createCodebasePrompt(codebaseInfo),
+                        } as const;
+                      }
+                      return msg;
+                    }),
+                    {
+                      role: "assistant",
+                      content: removeNonEssentialTags(originalFullResponse),
+                    },
+                    ...previousAttempts,
+                    { role: "user", content: problemFixPrompt },
+                  ],
+                });
+                previousAttempts.push({
+                  role: "user",
+                  content: problemFixPrompt,
+                });
+                const result = await processStreamChunks({
+                  fullStream,
+                  fullResponse,
+                  abortController,
+                  chatId: req.chatId,
+                  processResponseChunkUpdate,
+                });
+                fullResponse = result.fullResponse;
+                previousAttempts.push({
+                  role: "assistant",
+                  content: removeNonEssentialTags(result.incrementalResponse),
+                });
+
+                problemReport = await generateProblemReport({
+                  fullResponse,
+                  appPath: getDyadAppPath(updatedChat.app.path),
+                });
+              }
+            } catch (error) {
+              logger.error(
+                "Error generating problem report or auto-fixing:",
+                settings.enableAutoFixProblems,
+                error,
+              );
             }
           }
         } catch (streamError) {
@@ -607,12 +983,18 @@ This conversation includes one or more image attachments. When the user uploads 
           .update(messages)
           .set({ content: fullResponse })
           .where(eq(messages.id, placeholderAssistantMessage.id));
-
-        if (readSettings().autoApproveChanges) {
+        const settings = readSettings();
+        if (
+          settings.autoApproveChanges &&
+          settings.selectedChatMode !== "ask"
+        ) {
           const status = await processFullResponseActions(
             fullResponse,
             req.chatId,
-            { chatSummary, messageId: placeholderAssistantMessage.id }, // Use placeholder ID
+            {
+              chatSummary,
+              messageId: placeholderAssistantMessage.id,
+            }, // Use placeholder ID
           );
 
           const chat = await db.query.chats.findFirst({
@@ -684,6 +1066,8 @@ This conversation includes one or more image attachments. When the user uploads 
       );
       // Clean up the abort controller
       activeStreams.delete(req.chatId);
+      // Clean up file uploads state on error
+      FileUploadsState.getInstance().clear();
       return "error";
     }
   });
@@ -711,10 +1095,31 @@ This conversation includes one or more image attachments. When the user uploads 
   });
 }
 
-export function formatMessages(
+export function formatMessagesForSummary(
   messages: { role: string; content: string | undefined }[],
 ) {
-  return messages
+  if (messages.length <= 8) {
+    // If we have 8 or fewer messages, include all of them
+    return messages
+      .map((m) => `<message role="${m.role}">${m.content}</message>`)
+      .join("\n");
+  }
+
+  // Take first 2 messages and last 6 messages
+  const firstMessages = messages.slice(0, 2);
+  const lastMessages = messages.slice(-6);
+
+  // Combine them with an indicator of skipped messages
+  const combinedMessages = [
+    ...firstMessages,
+    {
+      role: "system",
+      content: `[... ${messages.length - 8} messages omitted ...]`,
+    },
+    ...lastMessages,
+  ];
+
+  return combinedMessages
     .map((m) => `<message role="${m.role}">${m.content}</message>`)
     .join("\n");
 }
@@ -756,9 +1161,9 @@ async function replaceTextAttachmentWithContent(
 
 // Helper function to convert traditional message to one with proper image attachments
 async function prepareMessageWithAttachments(
-  message: CoreMessage,
+  message: ModelMessage,
   attachmentPaths: string[],
-): Promise<CoreMessage> {
+): Promise<ModelMessage> {
   let textContent = message.content;
   // Get the original text content
   if (typeof textContent !== "string") {
@@ -815,26 +1220,69 @@ async function prepareMessageWithAttachments(
   };
 }
 
-function cleanThinkingByEscapingDyadTags(text: string): string {
-  // Extract content inside <think> </think> tags
-  const thinkRegex = /<think>([\s\S]*?)<\/think>/g;
-
-  return text.replace(thinkRegex, (match, content) => {
-    // We are replacing the opening tag with a look-alike character
-    // to avoid issues where thinking content includes dyad tags
-    // and are mishandled by:
-    // 1. FE markdown parser
-    // 2. Main process response processor
-    const processedContent = content
-      .replace(/<dyad/g, "＜dyad")
-      .replace(/<\/dyad/g, "＜/dyad");
-
-    // Return the modified think tag with processed content
-    return `<think>${processedContent}</think>`;
-  });
+function removeNonEssentialTags(text: string): string {
+  return removeProblemReportTags(removeThinkingTags(text));
 }
 
 function removeThinkingTags(text: string): string {
   const thinkRegex = /<think>([\s\S]*?)<\/think>/g;
   return text.replace(thinkRegex, "").trim();
+}
+
+export function removeProblemReportTags(text: string): string {
+  const problemReportRegex =
+    /<dyad-problem-report[^>]*>[\s\S]*?<\/dyad-problem-report>/g;
+  return text.replace(problemReportRegex, "").trim();
+}
+
+export function removeDyadTags(text: string): string {
+  const dyadRegex = /<dyad-[^>]*>[\s\S]*?<\/dyad-[^>]*>/g;
+  return text.replace(dyadRegex, "").trim();
+}
+
+export function hasUnclosedDyadWrite(text: string): boolean {
+  // Find the last opening dyad-write tag
+  const openRegex = /<dyad-write[^>]*>/g;
+  let lastOpenIndex = -1;
+  let match;
+
+  while ((match = openRegex.exec(text)) !== null) {
+    lastOpenIndex = match.index;
+  }
+
+  // If no opening tag found, there's nothing unclosed
+  if (lastOpenIndex === -1) {
+    return false;
+  }
+
+  // Look for a closing tag after the last opening tag
+  const textAfterLastOpen = text.substring(lastOpenIndex);
+  const hasClosingTag = /<\/dyad-write>/.test(textAfterLastOpen);
+
+  return !hasClosingTag;
+}
+
+function escapeDyadTags(text: string): string {
+  // Escape dyad tags in reasoning content
+  // We are replacing the opening tag with a look-alike character
+  // to avoid issues where thinking content includes dyad tags
+  // and are mishandled by:
+  // 1. FE markdown parser
+  // 2. Main process response processor
+  return text.replace(/<dyad/g, "＜dyad").replace(/<\/dyad/g, "＜/dyad");
+}
+
+const CODEBASE_PROMPT_PREFIX = "This is my codebase.";
+function createCodebasePrompt(codebaseInfo: string): string {
+  return `${CODEBASE_PROMPT_PREFIX} ${codebaseInfo}`;
+}
+
+function createOtherAppsCodebasePrompt(otherAppsCodebaseInfo: string): string {
+  return `
+# Referenced Apps
+
+These are the other apps that I've mentioned in my prompt. These other apps' codebases are READ-ONLY.
+
+${otherAppsCodebaseInfo}
+`;
 }
